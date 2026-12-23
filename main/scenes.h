@@ -1,0 +1,143 @@
+#pragma once
+
+#include "co5300_raw.h"
+#include <cstdint>
+
+namespace glx {
+
+enum class SceneId : uint8_t {
+    GlxGears = 0, // Classic Mesa 1999 interlocking 3D gears
+    Teapot,       // Classic Utah Teapot (Gouraud smooth shading + Z-buffer)
+    CornellRt,    // Real-time dual-core ray-traced Cornell Box (reflections + shadows)
+    TexCube,      // Perspective-correct textured + bump-lit rotating cube
+    Count
+};
+
+const char* sceneName(SceneId id);
+
+struct HudState {
+    const char* scene_name = "GLXGEARS";
+    char fps_line[24]      = "0.0 FPS";
+    char info_line[36]     = "TE:OFF 720T";
+    bool te_enabled        = false;
+    float fps              = 0.0f;
+    uint16_t history_us[48]{};
+    uint8_t history_head   = 0;
+
+    void refreshStrings(int info_val, SceneId id);
+};
+
+class OpenGlSuite {
+public:
+    bool init();
+
+    void prepareFrame(SceneId id, float dt_sec, float rotx_deg, float roty_deg, float rotz_deg);
+    int metricValue(SceneId id) const; // visible tris (or ray count marker)
+
+    // Thread-safe for disjoint row slices [row_begin, row_end) within strip g.
+    void renderSlice(SceneId id, int core_idx, const raw_hw::StripGeom& g,
+                     int row_begin, int row_end, uint16_t* dst,
+                     const HudState& hud) const;
+
+private:
+    struct Vec3 { float x, y, z; };
+
+    // Shared flat / Gouraud screen triangle pool
+    static constexpr int kMaxVisTris = 1152;
+    struct ScreenTri {
+        int16_t x0, y0, x1, y1, x2, y2;
+        uint16_t z0, z1, z2;
+        uint8_t s0, s1, s2; // 0..63 Gouraud shade (Teapot)
+        int16_t min_y, max_y;
+        uint16_t color_be;
+    };
+
+    // 1. glxgears
+    static constexpr int kMaxTeeth = 20;
+    static constexpr int kGearCount = 3;
+    static constexpr int kMaxQuadsGear = kMaxTeeth * 9;
+    struct LocalQuad { Vec3 p[4]; Vec3 n; };
+    struct GearMesh {
+        float pos_x, pos_y, pos_z;
+        float speed, phase_rad;
+        int quad_count;
+        uint16_t shade_lut[64];
+        LocalQuad quads[kMaxQuadsGear];
+    };
+
+    // 2. Utah Teapot
+    static constexpr int kMaxTeapotVerts = 640;
+    static constexpr int kMaxTeapotTris  = 1152;
+    struct TeapotTri { uint16_t a, b, c; };
+
+    // 3. Textured + Bump Cube
+    struct CubeFace {
+        uint8_t v[4];
+        Vec3 n;
+        Vec3 t; // tangent for bump mapping
+        Vec3 b; // bitangent for bump mapping
+    };
+    struct ProjCubeFace {
+        int16_t x[4], y[4];
+        float rz[4];
+        float u[4], v[4];
+        float lx, ly, lz; // light dir in face tangent space!
+        float base_diff;
+        int16_t min_y, max_y;
+    };
+
+    void bakeGear(int idx, float inner_r, float outer_r, float width, int teeth, float tooth_depth,
+                  float px, float py, float pz, float speed, float phase_deg,
+                  float cr, float cg, float cb);
+    void buildTeapot();
+    void buildCubeTexture();
+
+    void prepGears(float dt, float rotx, float roty, float rotz);
+    void prepTeapot(float dt, float rotx, float roty, float rotz);
+    void prepCornell(float dt, float rotx, float roty);
+    void prepTexCube(float dt, float rotx, float roty, float rotz);
+
+    void renderGearsSlice(int core_idx, const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const;
+    void renderTeapotSlice(int core_idx, const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const;
+    void renderCornellSlice(const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const;
+    void renderTexCubeSlice(int core_idx, const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const;
+    void renderHudSlice(const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base, const HudState& hud) const;
+
+    // Shared internal SRAM Z-buffers (2 x 468 x 17 x 2 B = 31.8 KB)
+    static constexpr int kMaxSliceH = (raw_hw::kStripH + 1) / 2;
+    uint16_t* zbuf_[2]{};
+
+    // Shared triangle buffer
+    ScreenTri* vis_tris_ = nullptr;
+    int vis_tri_count_ = 0;
+
+    // glxgears data
+    GearMesh gears_[kGearCount]{};
+    float gear_angle_ = 0.0f;
+
+    // Utah Teapot data
+    Vec3* tp_pos_ = nullptr;
+    Vec3* tp_nrm_ = nullptr;
+    TeapotTri* tp_idx_ = nullptr;
+    int tp_vert_count_ = 0;
+    int tp_tri_count_ = 0;
+    uint16_t tp_shade_lut_[64]{};
+    float tp_spin_ = 0.0f;
+
+    // Cornell Box dynamic ray-tracing scene state
+    Vec3 rt_s0_pos_{}, rt_s1_pos_{};
+    float rt_s0_r_ = 0.50f, rt_s1_r_ = 0.36f;
+    Vec3 rt_cam_pos_{0, 0, -2.0f};
+    float rt_cam_cy_ = 1.0f, rt_cam_sy_ = 0.0f;
+    float rt_time_ = 0.0f;
+
+    // Textured + Bump Cube data
+    uint16_t cube_tex_[64 * 64]{};  // base RGB565 (native LE for fast multiply)
+    int8_t cube_nx_[64 * 64]{};     // tangent-space bump normal X (-127..127)
+    int8_t cube_ny_[64 * 64]{};     // tangent-space bump normal Y (-127..127)
+    ProjCubeFace cube_vis_[6]{};
+    int cube_vis_count_ = 0;
+    float cube_spin_ = 0.0f;
+};
+
+} // namespace glx
