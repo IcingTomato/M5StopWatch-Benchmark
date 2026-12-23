@@ -32,6 +32,9 @@ public:
     bool init();
 
     void prepareFrame(SceneId id, float dt_sec, float rotx_deg, float roty_deg, float rotz_deg);
+    // Optional Core 0/1 parallel work for prep phase (used by TexCube bump-map pre-shading).
+    bool needsParallelPrep(SceneId id) const { return id == SceneId::TexCube && cube_vis_count_ > 0; }
+    void prepParallelSlice(SceneId id, int core_idx) const;
     int metricValue(SceneId id) const; // visible tris (or ray count marker)
 
     // Thread-safe for disjoint row slices [row_begin, row_end) within strip g.
@@ -131,10 +134,11 @@ private:
     float rt_cam_cy_ = 1.0f, rt_cam_sy_ = 0.0f;
     float rt_time_ = 0.0f;
 
-    // Textured + Bump Cube data
-    uint16_t cube_tex_[64 * 64]{};  // base RGB565 (native LE for fast multiply)
-    int8_t cube_nx_[64 * 64]{};     // tangent-space bump normal X (-127..127)
-    int8_t cube_ny_[64 * 64]{};     // tangent-space bump normal Y (-127..127)
+    // Textured + Bump Cube data (pre-lit 64x64 per visible face -> 1 load + 1 store per pixel!)
+    uint32_t cube_tex32_[64 * 64]{}; // Pre-expanded 0x07E0F81F for 1-mul RGB565 scaling
+    int8_t cube_nx_[64 * 64]{};
+    int8_t cube_ny_[64 * 64]{};
+    uint16_t* cube_lit_tex_ = nullptr; // 3 x 4096 x 2 B = 24 KB internal SRAM
     ProjCubeFace cube_vis_[6]{};
     int cube_vis_count_ = 0;
     float cube_spin_ = 0.0f;

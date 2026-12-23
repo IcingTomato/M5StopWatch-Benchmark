@@ -30,18 +30,24 @@ inline uint32_t pack2(uint16_t c)
     return static_cast<uint32_t>(c) | (static_cast<uint32_t>(c) << 16);
 }
 
-inline uint16_t scale_rgb565_to_be(uint16_t native, int intensity_q8)
+// Use compiler -ffast-math reciprocal for / (empirically faster & smaller I-cache than hand-rolled Newton on LX7).
+inline float fast_rcp(float x)
 {
-    if (intensity_q8 <= 0) return 0;
-    if (intensity_q8 > 320) intensity_q8 = 320;
-    uint32_t r = ((native >> 11) & 0x1Fu) * intensity_q8 >> 8;
-    uint32_t g = ((native >> 5)  & 0x3Fu) * intensity_q8 >> 8;
-    uint32_t b = (native & 0x1Fu)         * intensity_q8 >> 8;
-    if (r > 31) r = 31;
-    if (g > 63) g = 63;
-    if (b > 31) b = 31;
-    const uint16_t out = static_cast<uint16_t>((r << 11) | (g << 5) | b);
-    return static_cast<uint16_t>((out >> 8) | (out << 8));
+    return 1.0f / x;
+}
+
+// Fast 1/span LUT (q16) for Gouraud scanlines — uint32_t so span=1 stores exact 65536 without 16-bit wrap!
+static uint32_t g_inv_span_q16[512]{};
+
+inline float fast_rsqrt(float x)
+{
+    const float xhalf = 0.5f * x;
+    uint32_t i;
+    std::memcpy(&i, &x, sizeof(i));
+    i = 0x5F375A86u - (i >> 1);
+    float y;
+    std::memcpy(&y, &i, sizeof(y));
+    return y * (1.5f - xhalf * y * y);
 }
 
 inline void fill_tri_z(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, int sh,
@@ -55,25 +61,30 @@ inline void fill_tri_z(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, in
     if (y2 < sy || y0 >= strip_end || y0 == y2) return;
 
     const int dy02 = y2 - y0;
-    const int32_t dx02 = ((x2 - x0) << 12) / dy02;
-    const int32_t dz02 = ((z2 - z0) << 10) / dy02;
+    const int dy01 = y1 - y0;
+    const int area = (x1 - x0) * dy02 - (x2 - x0) * dy01;
+    if (area == 0) return;
+    const float inv_area = 1.0f / static_cast<float>(area);
+    const int32_t dz_dx = static_cast<int32_t>(
+        static_cast<float>((z1 - z0) * dy02 - (z2 - z0) * dy01) * 1024.0f * inv_area);
+    const bool long_is_left = (area > 0);
+
+    const int32_t inv02 = (dy02 < 512) ? static_cast<int32_t>(g_inv_span_q16[dy02]) : (65536 / dy02);
+    const int32_t dx02 = ((x2 - x0) * inv02) >> 4;
+    const int32_t dz02 = ((z2 - z0) * inv02) >> 6;
     const int row_start = std::max(y0, sy);
     const int row_end   = std::min(y2, strip_end - 1);
     const int x_max     = sx + sw - 1;
 
-    auto draw_span = [&](int y, int32_t xa_fp, int32_t za_fp, int32_t xb_fp, int32_t zb_fp) {
-        int l = xa_fp >> 12, r = xb_fp >> 12;
-        int32_t zl = za_fp, zr = zb_fp;
-        if (l > r) { std::swap(l, r); std::swap(zl, zr); }
-        if (r < sx || l > x_max) return;
-        const int span = r - l;
-        const int32_t dz_dx = (span > 0) ? ((zr - zl) / span) : 0;
-        if (l < sx) { zl += dz_dx * (sx - l); l = sx; }
+    auto draw_span = [&](int y, int32_t xl_fp, int32_t zl_fp, int32_t xr_fp) {
+        int l = xl_fp >> 12, r = xr_fp >> 12;
+        if (r < sx || l > x_max || l > r) return;
+        int32_t z_cur = zl_fp;
+        if (l < sx) { z_cur += dz_dx * (sx - l); l = sx; }
         if (r > x_max) r = x_max;
         const int off = (y - sy) * sw + (l - sx);
         uint16_t* p = dst + off;
         uint16_t* zp = zbuf + off;
-        int32_t z_cur = zl;
         for (int x = l; x <= r; ++x) {
             const uint16_t z16 = static_cast<uint16_t>(z_cur >> 10);
             if (z16 < *zp) { *zp = z16; *p = col_be; }
@@ -81,35 +92,51 @@ inline void fill_tri_z(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, in
         }
     };
 
-    if (y1 > y0 && row_start < y1) {
-        const int dy01 = y1 - y0;
-        const int32_t dx01 = ((x1 - x0) << 12) / dy01;
-        const int32_t dz01 = ((z1 - z0) << 10) / dy01;
+    if (dy01 > 0 && row_start < y1) {
+        const int32_t inv01 = (dy01 < 512) ? static_cast<int32_t>(g_inv_span_q16[dy01]) : (65536 / dy01);
+        const int32_t dx01 = ((x1 - x0) * inv01) >> 4;
+        const int32_t dz01 = ((z1 - z0) * inv01) >> 6;
         const int t_end = std::min(y1 - 1, row_end);
         const int skip = row_start - y0;
         int32_t xa = (x0 << 12) + dx02 * skip, za = (z0 << 10) + dz02 * skip;
         int32_t xb = (x0 << 12) + dx01 * skip, zb = (z0 << 10) + dz01 * skip;
-        for (int y = row_start; y <= t_end; ++y) {
-            draw_span(y, xa, za, xb, zb);
-            xa += dx02; za += dz02; xb += dx01; zb += dz01;
+        if (long_is_left) {
+            for (int y = row_start; y <= t_end; ++y) {
+                draw_span(y, xa, za, xb);
+                xa += dx02; za += dz02; xb += dx01;
+            }
+        } else {
+            for (int y = row_start; y <= t_end; ++y) {
+                draw_span(y, xb, zb, xa);
+                xa += dx02; xb += dx01; zb += dz01;
+            }
         }
     }
-    if (y2 > y1 && row_end >= y1) {
-        const int dy12 = y2 - y1;
-        const int32_t dx12 = ((x2 - x1) << 12) / dy12;
-        const int32_t dz12 = ((z2 - z1) << 10) / dy12;
+    const int dy12 = y2 - y1;
+    if (dy12 > 0 && row_end >= y1) {
+        const int32_t inv12 = (dy12 < 512) ? static_cast<int32_t>(g_inv_span_q16[dy12]) : (65536 / dy12);
+        const int32_t dx12 = ((x2 - x1) * inv12) >> 4;
+        const int32_t dz12 = ((z2 - z1) * inv12) >> 6;
         const int b_start = std::max(y1, sy);
         const int skip_a = b_start - y0, skip_b = b_start - y1;
         int32_t xa = (x0 << 12) + dx02 * skip_a, za = (z0 << 10) + dz02 * skip_a;
         int32_t xb = (x1 << 12) + dx12 * skip_b, zb = (z1 << 10) + dz12 * skip_b;
-        for (int y = b_start; y <= row_end; ++y) {
-            draw_span(y, xa, za, xb, zb);
-            xa += dx02; za += dz02; xb += dx12; zb += dz12;
+        if (long_is_left) {
+            for (int y = b_start; y <= row_end; ++y) {
+                draw_span(y, xa, za, xb);
+                xa += dx02; za += dz02; xb += dx12;
+            }
+        } else {
+            for (int y = b_start; y <= row_end; ++y) {
+                draw_span(y, xb, zb, xa);
+                xa += dx02; xb += dx12; zb += dz12;
+            }
         }
     }
 }
 
-// True glShadeModel(GL_SMOOTH) Gouraud-shaded Z-buffered triangle rasterizer (Utah Teapot!).
+// True glShadeModel(GL_SMOOTH) Gouraud-shaded Z-buffered triangle rasterizer:
+// Constant planar dz_dx / ds_dx & left/right edge hoisted ONCE per triangle (zero per-row divides/64-bit muls/swaps!).
 inline void fill_tri_gouraud_z(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, int sh,
                                int x0, int y0, int z0, int s0,
                                int x1, int y1, int z1, int s1,
@@ -123,32 +150,38 @@ inline void fill_tri_gouraud_z(uint16_t* dst, uint16_t* zbuf, int sx, int sy, in
     if (y2 < sy || y0 >= strip_end || y0 == y2) return;
 
     const int dy02 = y2 - y0;
-    const int32_t dx02 = ((x2 - x0) << 12) / dy02;
-    const int32_t dz02 = ((z2 - z0) << 10) / dy02;
-    const int32_t ds02 = ((s2 - s0) << 12) / dy02;
+    const int dy01 = y1 - y0;
+    const int area = (x1 - x0) * dy02 - (x2 - x0) * dy01;
+    if (area == 0) return;
+    const float inv_area = 1.0f / static_cast<float>(area);
+    const int32_t dz_dx = static_cast<int32_t>(
+        static_cast<float>((z1 - z0) * dy02 - (z2 - z0) * dy01) * 1024.0f * inv_area);
+    const int32_t ds_dx = static_cast<int32_t>(
+        static_cast<float>((s1 - s0) * dy02 - (s2 - s0) * dy01) * 4096.0f * inv_area);
+    const bool long_is_left = (area > 0);
+
+    const int32_t inv02 = (dy02 < 512) ? static_cast<int32_t>(g_inv_span_q16[dy02]) : (65536 / dy02);
+    const int32_t dx02 = ((x2 - x0) * inv02) >> 4;
+    const int32_t dz02 = ((z2 - z0) * inv02) >> 6;
+    const int32_t ds02 = ((s2 - s0) * inv02) >> 4;
     const int row_start = std::max(y0, sy);
     const int row_end   = std::min(y2, strip_end - 1);
     const int x_max     = sx + sw - 1;
 
-    auto draw_span = [&](int y, int32_t xa, int32_t za, int32_t sa, int32_t xb, int32_t zb, int32_t sb) {
-        int l = xa >> 12, r = xb >> 12;
-        int32_t zl = za, zr = zb, sl = sa, sr = sb;
-        if (l > r) { std::swap(l, r); std::swap(zl, zr); std::swap(sl, sr); }
-        if (r < sx || l > x_max) return;
-        const int span = r - l;
-        const int32_t dz_dx = (span > 0) ? ((zr - zl) / span) : 0;
-        const int32_t ds_dx = (span > 0) ? ((sr - sl) / span) : 0;
+    auto draw_span = [&](int y, int32_t xl_fp, int32_t zl_fp, int32_t sl_fp, int32_t xr_fp) {
+        int l = xl_fp >> 12, r = xr_fp >> 12;
+        if (r < sx || l > x_max || l > r) return;
+        int32_t z_cur = zl_fp, s_cur = sl_fp;
         if (l < sx) {
             const int clip = sx - l;
-            zl += dz_dx * clip;
-            sl += ds_dx * clip;
+            z_cur += dz_dx * clip;
+            s_cur += ds_dx * clip;
             l = sx;
         }
         if (r > x_max) r = x_max;
         const int off = (y - sy) * sw + (l - sx);
         uint16_t* p = dst + off;
         uint16_t* zp = zbuf + off;
-        int32_t z_cur = zl, s_cur = sl;
         for (int x = l; x <= r; ++x) {
             const uint16_t z16 = static_cast<uint16_t>(z_cur >> 10);
             if (z16 < *zp) {
@@ -162,43 +195,58 @@ inline void fill_tri_gouraud_z(uint16_t* dst, uint16_t* zbuf, int sx, int sy, in
         }
     };
 
-    if (y1 > y0 && row_start < y1) {
-        const int dy01 = y1 - y0;
-        const int32_t dx01 = ((x1 - x0) << 12) / dy01;
-        const int32_t dz01 = ((z1 - z0) << 10) / dy01;
-        const int32_t ds01 = ((s1 - s0) << 12) / dy01;
+    if (dy01 > 0 && row_start < y1) {
+        const int32_t inv01 = (dy01 < 512) ? static_cast<int32_t>(g_inv_span_q16[dy01]) : (65536 / dy01);
+        const int32_t dx01 = ((x1 - x0) * inv01) >> 4;
+        const int32_t dz01 = ((z1 - z0) * inv01) >> 6;
+        const int32_t ds01 = ((s1 - s0) * inv01) >> 4;
         const int t_end = std::min(y1 - 1, row_end);
         const int skip = row_start - y0;
         int32_t xa = (x0 << 12) + dx02 * skip, za = (z0 << 10) + dz02 * skip, sa = (s0 << 12) + ds02 * skip;
         int32_t xb = (x0 << 12) + dx01 * skip, zb = (z0 << 10) + dz01 * skip, sb = (s0 << 12) + ds01 * skip;
-        for (int y = row_start; y <= t_end; ++y) {
-            draw_span(y, xa, za, sa, xb, zb, sb);
-            xa += dx02; za += dz02; sa += ds02; xb += dx01; zb += dz01; sb += ds01;
+        if (long_is_left) {
+            for (int y = row_start; y <= t_end; ++y) {
+                draw_span(y, xa, za, sa, xb);
+                xa += dx02; za += dz02; sa += ds02; xb += dx01;
+            }
+        } else {
+            for (int y = row_start; y <= t_end; ++y) {
+                draw_span(y, xb, zb, sb, xa);
+                xa += dx02; xb += dx01; zb += dz01; sb += ds01;
+            }
         }
     }
-    if (y2 > y1 && row_end >= y1) {
-        const int dy12 = y2 - y1;
-        const int32_t dx12 = ((x2 - x1) << 12) / dy12;
-        const int32_t dz12 = ((z2 - z1) << 10) / dy12;
-        const int32_t ds12 = ((s2 - s1) << 12) / dy12;
+    const int dy12 = y2 - y1;
+    if (dy12 > 0 && row_end >= y1) {
+        const int32_t inv12 = (dy12 < 512) ? static_cast<int32_t>(g_inv_span_q16[dy12]) : (65536 / dy12);
+        const int32_t dx12 = ((x2 - x1) * inv12) >> 4;
+        const int32_t dz12 = ((z2 - z1) * inv12) >> 6;
+        const int32_t ds12 = ((s2 - s1) * inv12) >> 4;
         const int b_start = std::max(y1, sy);
         const int sa_skip = b_start - y0, sb_skip = b_start - y1;
         int32_t xa = (x0 << 12) + dx02 * sa_skip, za = (z0 << 10) + dz02 * sa_skip, sa = (s0 << 12) + ds02 * sa_skip;
         int32_t xb = (x1 << 12) + dx12 * sb_skip, zb = (z1 << 10) + dz12 * sb_skip, sb = (s1 << 12) + ds12 * sb_skip;
-        for (int y = b_start; y <= row_end; ++y) {
-            draw_span(y, xa, za, sa, xb, zb, sb);
-            xa += dx02; za += dz02; sa += ds02; xb += dx12; zb += dz12; sb += ds12;
+        if (long_is_left) {
+            for (int y = b_start; y <= row_end; ++y) {
+                draw_span(y, xa, za, sa, xb);
+                xa += dx02; za += dz02; sa += ds02; xb += dx12;
+            }
+        } else {
+            for (int y = b_start; y <= row_end; ++y) {
+                draw_span(y, xb, zb, sb, xa);
+                xa += dx02; xb += dx12; zb += dz12; sb += ds12;
+            }
         }
     }
 }
 
-// Perspective-correct (u/z, v/z, 1/z) bump-mapped Z-buffered triangle rasterizer (16-px affine sub-spans).
-inline void fill_tri_tex_bump_z(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, int sh,
+// Blazing perspective-correct (u/z, v/z, 1/z) rasterizer reading pre-lit 64x64 face texture:
+// Reuses right-edge reciprocal across consecutive 32-px affine chunks (halves FP divides!).
+inline void fill_tri_tex_prelit(uint16_t* dst, int sx, int sy, int sw, int sh,
                                 int x0, int y0, float w0, float u0, float v0,
                                 int x1, int y1, float w1, float u1, float v1,
                                 int x2, int y2, float w2, float u2, float v2,
-                                const uint16_t* tex64, const int8_t* nx64, const int8_t* ny64,
-                                float lx, float ly, float lz)
+                                const uint16_t* lit_tex64)
 {
     if (y0 > y1) { std::swap(y0,y1); std::swap(x0,x1); std::swap(w0,w1); std::swap(u0,u1); std::swap(v0,v1); }
     if (y1 > y2) { std::swap(y1,y2); std::swap(x1,x2); std::swap(w1,w2); std::swap(u1,u2); std::swap(v1,v2); }
@@ -207,75 +255,51 @@ inline void fill_tri_tex_bump_z(uint16_t* dst, uint16_t* zbuf, int sx, int sy, i
     if (y2 < sy || y0 >= strip_end || y0 == y2) return;
 
     const float inv_dy02 = 1.0f / static_cast<float>(y2 - y0);
-    const float dx02 = (x2 - x0) * inv_dy02;
-    const float dw02 = (w2 - w0) * inv_dy02;
-    const float du02 = (u2 - u0) * inv_dy02;
-    const float dv02 = (v2 - v0) * inv_dy02;
-
-    const int row_start = std::max(y0, sy);
-    const int row_end   = std::min(y2, strip_end - 1);
-    const int x_max     = sx + sw - 1;
-    const int lx_q8 = static_cast<int>(lx * 256.0f);
-    const int ly_q8 = static_cast<int>(ly * 256.0f);
-    const int lz_q8 = static_cast<int>(lz * 256.0f);
+    const float dx02 = (x2 - x0) * inv_dy02, dw02 = (w2 - w0) * inv_dy02, du02 = (u2 - u0) * inv_dy02, dv02 = (v2 - v0) * inv_dy02;
+    const int row_start = std::max(y0, sy), row_end = std::min(y2, strip_end - 1), x_max = sx + sw - 1;
 
     auto draw_span = [&](int y, float xa, float wa, float ua, float va, float xb, float wb, float ub, float vb) {
         if (xa > xb) { std::swap(xa,xb); std::swap(wa,wb); std::swap(ua,ub); std::swap(va,vb); }
-        int l = static_cast<int>(xa);
-        int r = static_cast<int>(xb);
+        int l = static_cast<int>(xa), r = static_cast<int>(xb);
         if (r < sx || l > x_max || r <= l) return;
 
         const float inv_dx = 1.0f / (xb - xa);
-        const float dw = (wb - wa) * inv_dx;
-        const float du = (ub - ua) * inv_dx;
-        const float dv = (vb - va) * inv_dx;
+        const float dw = (wb - wa) * inv_dx, du = (ub - ua) * inv_dx, dv = (vb - va) * inv_dx;
         if (l < sx) {
             const float clip = static_cast<float>(sx - l);
             wa += dw * clip; ua += du * clip; va += dv * clip; l = sx;
         }
         if (r > x_max) r = x_max;
 
-        const int off = (y - sy) * sw + (l - sx);
-        uint16_t* p = dst + off;
-        uint16_t* zp = zbuf + off;
-
+        uint16_t* p = dst + (y - sy) * sw + (l - sx);
         int x = l;
+        const float z_init = fast_rcp(wa);
+        float tx_a = ua * z_init, ty_a = va * z_init;
         while (x <= r) {
-            const int chunk_end = std::min(r, x + 15);
+            const int chunk_end = std::min(r, x + 31);
             const int len = chunk_end - x;
-            const float z_a = 1.0f / wa;
-            const float tx_a = ua * z_a;
-            const float ty_a = va * z_a;
-            const uint16_t z16_a = static_cast<uint16_t>(std::clamp(static_cast<int>(z_a * 1024.0f), 1, 65000));
-
             int32_t u_fp = static_cast<int32_t>(tx_a * 65536.0f);
             int32_t v_fp = static_cast<int32_t>(ty_a * 65536.0f);
             int32_t du_fp = 0, dv_fp = 0;
-
+            float tx_b = tx_a, ty_b = ty_a;
             if (len > 0) {
-                const float wb_c = wa + dw * len;
-                const float ub_c = ua + du * len;
-                const float vb_c = va + dv * len;
-                const float z_b = 1.0f / wb_c;
-                du_fp = static_cast<int32_t>((ub_c * z_b - tx_a) * 65536.0f / len);
-                dv_fp = static_cast<int32_t>((vb_c * z_b - ty_a) * 65536.0f / len);
+                const float w_next = wa + dw * (len + 1);
+                const float u_next = ua + du * (len + 1);
+                const float v_next = va + dv * (len + 1);
+                const float z_b = fast_rcp(w_next);
+                tx_b = u_next * z_b;
+                ty_b = v_next * z_b;
+                const float inv_step = static_cast<float>(g_inv_span_q16[len + 1]);
+                du_fp = static_cast<int32_t>((tx_b - tx_a) * inv_step);
+                dv_fp = static_cast<int32_t>((ty_b - ty_a) * inv_step);
+                wa = w_next; ua = u_next; va = v_next;
             }
-
             for (int px = x; px <= chunk_end; ++px) {
-                if (z16_a < *zp) {
-                    *zp = z16_a;
-                    const int ti = (((v_fp >> 16) & 63) << 6) | ((u_fp >> 16) & 63);
-                    // Tangent-space bump lighting (N . L): N = (nx/127, ny/127, ~1).
-                    int ndotl = (nx64[ti] * lx_q8 + ny64[ti] * ly_q8 + 115 * lz_q8) >> 7;
-                    if (ndotl < 0) ndotl = 0;
-                    const int lit = 76 + ((ndotl * 240) >> 8);
-                    *p = scale_rgb565_to_be(tex64[ti], lit);
-                }
-                ++p; ++zp; u_fp += du_fp; v_fp += dv_fp;
+                *p++ = lit_tex64[((v_fp >> 10) & 0xFC0u) | ((u_fp >> 16) & 63u)];
+                u_fp += du_fp;
+                v_fp += dv_fp;
             }
-            wa += dw * (len + 1);
-            ua += du * (len + 1);
-            va += dv * (len + 1);
+            tx_a = tx_b; ty_a = ty_b;
             x = chunk_end + 1;
         }
     };
@@ -347,8 +371,12 @@ bool OpenGlSuite::init()
     vis_tris_ = static_cast<ScreenTri*>(heap_caps_malloc(sizeof(ScreenTri) * kMaxVisTris, caps));
     tp_pos_   = static_cast<Vec3*>(heap_caps_malloc(sizeof(Vec3) * kMaxTeapotVerts, caps));
     tp_nrm_   = static_cast<Vec3*>(heap_caps_malloc(sizeof(Vec3) * kMaxTeapotVerts, caps));
-    tp_idx_   = static_cast<TeapotTri*>(heap_caps_malloc(sizeof(TeapotTri) * kMaxTeapotTris, caps));
-    if (!zbuf_[0] || !zbuf_[1] || !vis_tris_ || !tp_pos_ || !tp_nrm_ || !tp_idx_) return false;
+    tp_idx_       = static_cast<TeapotTri*>(heap_caps_malloc(sizeof(TeapotTri) * kMaxTeapotTris, caps));
+    cube_lit_tex_ = static_cast<uint16_t*>(heap_caps_malloc(3 * 64 * 64 * sizeof(uint16_t), caps));
+    if (!zbuf_[0] || !zbuf_[1] || !vis_tris_ || !tp_pos_ || !tp_nrm_ || !tp_idx_ || !cube_lit_tex_) return false;
+
+    g_inv_span_q16[0] = 0;
+    for (int i = 1; i < 512; ++i) g_inv_span_q16[i] = 65536u / static_cast<uint32_t>(i);
 
     // 1. glxgears
     bakeGear(0, 1.0f, 4.0f, 1.0f, 20, 0.7f, -3.0f,  2.0f, 0.0f,  1.0f,   0.0f, 0.85f, 0.10f, 0.02f);
@@ -510,8 +538,8 @@ void OpenGlSuite::buildTeapot()
                 const uint16_t b = base + ri * sides + s1;
                 const uint16_t c = base + (ri + 1) * sides + s1;
                 const uint16_t d = base + (ri + 1) * sides + si;
-                add_t(a, b, c);
-                add_t(a, c, d);
+                add_t(a, c, b);
+                add_t(a, d, c);
             }
         }
     };
@@ -577,8 +605,8 @@ void OpenGlSuite::buildCubeTexture()
                 h = 84; r = 32; g = 62; b = 122;
             }
             height[(y << 6) | x] = h;
-            // Native LE RGB565 (fast channel multiply in bump shader!).
-            cube_tex_[(y << 6) | x] = static_cast<uint16_t>(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
+            const uint16_t nat = static_cast<uint16_t>(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
+            cube_tex32_[(y << 6) | x] = (static_cast<uint32_t>(nat) | (static_cast<uint32_t>(nat) << 16)) & 0x07E0F81Fu;
         }
     }
 
@@ -712,9 +740,9 @@ void OpenGlSuite::prepTeapot(float dt, float rotx_deg, float roty_deg, float rot
         const float rnx = m00 * n.x + m01 * n.y + m02 * n.z;
         const float rny = m10 * n.x + m11 * n.y + m12 * n.z;
         const float rnz = m20 * n.x + m21 * n.y + m22 * n.z;
-        // Two-sided smooth intensity so thin spout/handle interiors look solid under any angle.
-        float ndotl = std::fabs(rnx * kLightX + rny * kLightY + rnz * kLightZ);
-        if (ndotl > 1.0f) ndotl = 1.0f;
+        float ndotl = rnx * kLightX + rny * kLightY + rnz * kLightZ;
+        if (ndotl < 0.0f) ndotl = 0.0f;
+        else if (ndotl > 1.0f) ndotl = 1.0f;
         ps[i] = static_cast<uint8_t>(ndotl * 63.0f);
     }
 
@@ -722,12 +750,17 @@ void OpenGlSuite::prepTeapot(float dt, float rotx_deg, float roty_deg, float rot
     for (int i = 0; i < tp_tri_count_; ++i) {
         if (vis_tri_count_ >= kMaxVisTris) break;
         const TeapotTri& tr = tp_idx_[i];
+        const int x0 = px[tr.a], y0 = py[tr.a];
+        const int x1 = px[tr.b], y1 = py[tr.b];
+        const int x2 = px[tr.c], y2 = py[tr.c];
+        // Exact perspective 2D backface cull (outward front-facing winding has negative signed area).
+        if ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) >= 0) continue;
         ScreenTri& t = vis_tris_[vis_tri_count_++];
-        t.x0 = px[tr.a]; t.y0 = py[tr.a]; t.z0 = pz[tr.a]; t.s0 = ps[tr.a];
-        t.x1 = px[tr.b]; t.y1 = py[tr.b]; t.z1 = pz[tr.b]; t.s1 = ps[tr.b];
-        t.x2 = px[tr.c]; t.y2 = py[tr.c]; t.z2 = pz[tr.c]; t.s2 = ps[tr.c];
-        t.min_y = std::min({t.y0, t.y1, t.y2});
-        t.max_y = std::max({t.y0, t.y1, t.y2});
+        t.x0 = static_cast<int16_t>(x0); t.y0 = static_cast<int16_t>(y0); t.z0 = pz[tr.a]; t.s0 = ps[tr.a];
+        t.x1 = static_cast<int16_t>(x1); t.y1 = static_cast<int16_t>(y1); t.z1 = pz[tr.b]; t.s1 = ps[tr.b];
+        t.x2 = static_cast<int16_t>(x2); t.y2 = static_cast<int16_t>(y2); t.z2 = pz[tr.c]; t.s2 = ps[tr.c];
+        t.min_y = static_cast<int16_t>(std::min({y0, y1, y2}));
+        t.max_y = static_cast<int16_t>(std::max({y0, y1, y2}));
     }
 }
 
@@ -791,7 +824,9 @@ void OpenGlSuite::prepTexCube(float dt, float rotx_deg, float roty_deg, float ro
         const float rnx = m00 * f.n.x + m01 * f.n.y + m02 * f.n.z;
         const float rny = m10 * f.n.x + m11 * f.n.y + m12 * f.n.z;
         const float rnz = m20 * f.n.x + m21 * f.n.y + m22 * f.n.z;
-        if (rnz >= 0.0f) continue;
+        // Exact perspective backface cull: dot(rn, face_center_in_cam_space) >= 0 means facing away from eye.
+        // Guaranteed 1..3 non-overlapping front faces at any angle (zero clipping/overdraw artifacts!).
+        if (s - 0.14f * rny + cam_dist * rnz >= 0.0f) continue;
 
         const float rtx = m00 * f.t.x + m01 * f.t.y + m02 * f.t.z;
         const float rty = m10 * f.t.x + m11 * f.t.y + m12 * f.t.z;
@@ -813,6 +848,30 @@ void OpenGlSuite::prepTexCube(float dt, float rotx_deg, float roty_deg, float ro
             pf.u[k] = u_c[k]; pf.v[k] = v_c[k];
             pf.min_y = std::min(pf.min_y, pf.y[k]);
             pf.max_y = std::max(pf.max_y, pf.y[k]);
+        }
+    }
+}
+
+void OpenGlSuite::prepParallelSlice(SceneId id, int core_idx) const
+{
+    if (id != SceneId::TexCube || !cube_lit_tex_) return;
+    // Exact 50/50 split of each visible face's 64x64 bump-map shading across Core 0 and Core 1.
+    const int ti_begin = (core_idx & 1) ? 2048 : 0;
+    const int ti_end   = ti_begin + 2048;
+    for (int fi = 0; fi < cube_vis_count_ && fi < 3; ++fi) {
+        const ProjCubeFace& pf = cube_vis_[fi];
+        uint16_t* dst_tex = cube_lit_tex_ + fi * 4096;
+        const int lx_q5 = static_cast<int>(pf.lx * 32.0f);
+        const int ly_q5 = static_cast<int>(pf.ly * 32.0f);
+        const int lz_term = static_cast<int>(115.0f * pf.lz * 32.0f);
+        for (int ti = ti_begin; ti < ti_end; ++ti) {
+            int ndotl = (cube_nx_[ti] * lx_q5 + cube_ny_[ti] * ly_q5 + lz_term) >> 7;
+            if (ndotl < 0) ndotl = 0;
+            int lit5 = 9 + ((ndotl * 24) >> 5);
+            if (lit5 > 32) lit5 = 32;
+            const uint32_t x = ((cube_tex32_[ti] * static_cast<uint32_t>(lit5)) >> 5) & 0x07E0F81Fu;
+            const uint16_t out = static_cast<uint16_t>(x | (x >> 16));
+            dst_tex[ti] = static_cast<uint16_t>((out >> 8) | (out << 8));
         }
     }
 }
@@ -856,11 +915,12 @@ void OpenGlSuite::renderTeapotSlice(int core_idx, const raw_hw::StripGeom& g, in
     uint16_t* zb = zbuf_[core_idx & 1];
     const size_t bytes = static_cast<size_t>(g.w) * sh * sizeof(uint16_t);
     std::memset(base, 0x00, bytes);
-    std::memset(zb,   0xFF, bytes);
     const int strip_end = sy + sh;
+    bool z_cleared = false;
     for (int i = 0; i < vis_tri_count_; ++i) {
         const ScreenTri& t = vis_tris_[i];
         if (t.max_y < sy || t.min_y >= strip_end) continue;
+        if (!z_cleared) { std::memset(zb, 0xFF, bytes); z_cleared = true; }
         fill_tri_gouraud_z(base, zb, g.x0, sy, g.w, sh,
                            t.x0, t.y0, t.z0, t.s0,
                            t.x1, t.y1, t.z1, t.s1,
@@ -869,97 +929,105 @@ void OpenGlSuite::renderTeapotSlice(int core_idx, const raw_hw::StripGeom& g, in
     }
 }
 
-// Genuine dual-core real-time ray-traced Cornell Box (2x2 pixel pairs, 1-bounce mirror reflections + hard shadows!).
+// TURBO dual-core real-time ray-traced Cornell Box (exact 2x2 pixel grid):
+// - Unnormalized primary rays: t_floor/t_ceil hoisted once per row, fast_rsqrt skipped on ~80% non-sphere rays
+// - Multiplication-guarded wall tests: zero wasted wall divides on closer hits
+// - Sqrt-free algebraic shadow ray sphere occlusion
+// - Odd rows memcpy even rows (even-aligned Core 0/1 split eliminates duplicate row traces!)
 void OpenGlSuite::renderCornellSlice(const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const
 {
     constexpr float kLx = 0.0f, kLy = -0.97f, kLz = 1.40f;
     const float s0x = rt_s0_pos_.x, s0y = rt_s0_pos_.y, s0z = rt_s0_pos_.z, s0r2 = rt_s0_r_ * rt_s0_r_;
     const float s1x = rt_s1_pos_.x, s1y = rt_s1_pos_.y, s1z = rt_s1_pos_.z, s1r2 = rt_s1_r_ * rt_s1_r_;
+    const float inv_s0r = 1.0f / rt_s0_r_;
+    const float inv_s1r = 1.0f / rt_s1_r_;
     const float ox0 = rt_cam_pos_.x, oy0 = rt_cam_pos_.y, oz0 = rt_cam_pos_.z;
     const float cy = rt_cam_cy_, sy_r = rt_cam_sy_;
     const int pairs = g.w >> 1;
+    const float oc0x = ox0 - s0x, oc0y = oy0 - s0y, oc0z = oz0 - s0z;
+    const float oc0_c = oc0x * oc0x + oc0y * oc0y + oc0z * oc0z - s0r2;
+    const float oc1x = ox0 - s1x, oc1y = oy0 - s1y, oc1z = oz0 - s1z;
+    const float oc1_c = oc1x * oc1x + oc1y * oc1y + oc1z * oc1z - s1r2;
+    const float dl = -1.0f - ox0, dr = 1.0f - ox0;
+    const float df =  1.0f - oy0, dc = -1.0f - oy0;
+    const float db =  2.6f - oz0;
+    const size_t row_bytes = static_cast<size_t>(g.w) * sizeof(uint16_t);
 
-    auto trace_box = [&](float ox, float oy, float oz, float dx, float dy, float dz,
-                         float& cr, float& cg, float& cb, bool allow_reflect) {
-        float best_t = 1e9f;
-        int hit = -1; // 0=s0 mirror, 1=s1 gold, 2=left red, 3=right green, 4=floor, 5=ceil, 6=back
+    auto trace_ray = [&](float dx, float dy, float dz, float dir_len2, float t_floor, float t_ceil) -> uint16_t {
+        // Start best_t from precomputed floor/ceiling distance (zero divides!).
+        float best_t = t_floor;
+        int hit = 4;
+        if (t_ceil < best_t) { best_t = t_ceil; hit = 5; }
 
-        // Spheres
-        auto hit_sphere = [&](float sx, float sy_s, float sz, float r2, int id) {
-            const float ocx = ox - sx, ocy = oy - sy_s, ocz = oz - sz;
-            const float b = ocx * dx + ocy * dy + ocz * dz;
-            const float c = ocx * ocx + ocy * ocy + ocz * ocz - r2;
-            const float disc = b * b - c;
-            if (disc > 0.0f) {
-                const float t = -b - std::sqrt(disc);
-                if (t > 0.002f && t < best_t) { best_t = t; hit = id; }
+        // Multiplication-guarded wall tests: only divide when a wall actually beats best_t!
+        if (dx * best_t < dl) { best_t = dl * fast_rcp(dx); hit = 2; }
+        else if (dx * best_t > dr) { best_t = dr * fast_rcp(dx); hit = 3; }
+        if (dz * best_t > db) { best_t = db * fast_rcp(dz); hit = 6; }
+
+        // Unnormalized sphere intersection: b = oc·D, disc = b^2 - a*c, only compute inv_a on hit!
+        const float b0 = oc0x * dx + oc0y * dy + oc0z * dz;
+        if (b0 < 0.0f) {
+            const float d = b0 * b0 - dir_len2 * oc0_c;
+            if (d > 0.0f) {
+                const float inv_a = fast_rcp(dir_len2);
+                const float t = (-b0 - d * fast_rsqrt(d)) * inv_a;
+                if (t > 0.002f && t < best_t) { best_t = t; hit = 0; }
             }
-        };
-        hit_sphere(s0x, s0y, s0z, s0r2, 0);
-        hit_sphere(s1x, s1y, s1z, s1r2, 1);
-
-        // Box planes (x=±1, y=±1, z=2.6)
-        if (dx < -1e-4f) { const float t = (-1.0f - ox) / dx; if (t > 0.002f && t < best_t) { best_t = t; hit = 2; } }
-        if (dx >  1e-4f) { const float t = ( 1.0f - ox) / dx; if (t > 0.002f && t < best_t) { best_t = t; hit = 3; } }
-        if (dy >  1e-4f) { const float t = ( 1.0f - oy) / dy; if (t > 0.002f && t < best_t) { best_t = t; hit = 4; } }
-        if (dy < -1e-4f) { const float t = (-1.0f - oy) / dy; if (t > 0.002f && t < best_t) { best_t = t; hit = 5; } }
-        if (dz >  1e-4f) { const float t = ( 2.6f - oz) / dz; if (t > 0.002f && t < best_t) { best_t = t; hit = 6; } }
-
-        if (hit < 0) { cr = cg = cb = 0.0f; return; }
-        const float hx = ox + dx * best_t, hy = oy + dy * best_t, hz = oz + dz * best_t;
-
-        // Area light panel on ceiling.
-        if (hit == 5 && hx > -0.38f && hx < 0.38f && hz > 1.05f && hz < 1.75f) {
-            cr = cg = cb = 1.0f;
-            return;
+        }
+        const float b1 = oc1x * dx + oc1y * dy + oc1z * dz;
+        if (b1 < 0.0f) {
+            const float d = b1 * b1 - dir_len2 * oc1_c;
+            if (d > 0.0f) {
+                const float inv_a = fast_rcp(dir_len2);
+                const float t = (-b1 - d * fast_rsqrt(d)) * inv_a;
+                if (t > 0.002f && t < best_t) { best_t = t; hit = 1; }
+            }
         }
 
-        // Surface normal & albedo.
-        float nx = 0, ny = 0, nz = 0;
-        float ar = 0.85f, ag = 0.84f, ab = 0.80f;
-        if (hit == 0) {
-            const float inv = 1.0f / rt_s0_r_;
-            nx = (hx - s0x) * inv; ny = (hy - s0y) * inv; nz = (hz - s0z) * inv;
-            ar = 0.90f; ag = 0.94f; ab = 0.98f;
-        } else if (hit == 1) {
-            const float inv = 1.0f / rt_s1_r_;
-            nx = (hx - s1x) * inv; ny = (hy - s1y) * inv; nz = (hz - s1z) * inv;
-            ar = 0.95f; ag = 0.68f; ab = 0.22f;
-        } else if (hit == 2) { nx = 1;  ar = 0.86f; ag = 0.14f; ab = 0.12f; }
-          else if (hit == 3) { nx = -1; ar = 0.14f; ag = 0.84f; ab = 0.24f; }
-          else if (hit == 4) {
-              ny = -1;
-              const bool chk = ((static_cast<int>(std::floor(hx * 3.0f)) ^ static_cast<int>(std::floor(hz * 3.0f))) & 1);
-              if (chk) { ar = 0.62f; ag = 0.62f; ab = 0.60f; }
-          } else if (hit == 5) { ny = 1; }
-          else { nz = -1; }
+        const float hx = ox0 + dx * best_t;
+        const float hy = oy0 + dy * best_t;
+        const float hz = oz0 + dz * best_t;
 
-        // Chrome mirror reflection ray (1 bounce).
-        if (allow_reflect && (hit == 0 || hit == 1)) {
-            const float ddn = 2.0f * (dx * nx + dy * ny + dz * nz);
-            const float rdx = dx - ddn * nx, rdy = dy - ddn * ny, rdz = dz - ddn * nz;
-            float rr = 0, rg = 0, rb = 0;
-            // Recursive 1-bounce non-inline lambda? Call manual wall/sphere shade below.
+        if (hit == 5 && hx > -0.38f && hx < 0.38f && hz > 1.05f && hz < 1.75f) {
+            return 0xFFFFu;
+        }
+
+        float cr, cg, cb;
+        if (hit == 0 || hit == 1) {
+            // Normalize primary ray ONLY for the ~20% sphere-hit pixels!
+            const float inv_d = fast_rsqrt(dir_len2);
+            const float ndx = dx * inv_d, ndy = dy * inv_d, ndz = dz * inv_d;
+            const float nx = (hit == 0) ? (hx - s0x) * inv_s0r : (hx - s1x) * inv_s1r;
+            const float ny = (hit == 0) ? (hy - s0y) * inv_s0r : (hy - s1y) * inv_s1r;
+            const float nz = (hit == 0) ? (hz - s0z) * inv_s0r : (hz - s1z) * inv_s1r;
+            const float ddn = 2.0f * (ndx * nx + ndy * ny + ndz * nz);
+            const float rdx = ndx - ddn * nx, rdy = ndy - ddn * ny, rdz = ndz - ddn * nz;
             float rbest = 1e9f; int rhit = -1;
-            auto rh = [&](float sx, float sy_s, float sz, float r2, int id) {
-                const float ocx = hx - sx, ocy = hy - sy_s, ocz = hz - sz;
+
+            if (rdy > 1e-4f) { rbest = (1.0f - hy) * fast_rcp(rdy); rhit = 4; }
+            else if (rdy < -1e-4f) { rbest = (-1.0f - hy) * fast_rcp(rdy); rhit = 5; }
+            if (rdx * rbest < -1.0f - hx) { rbest = (-1.0f - hx) * fast_rcp(rdx); rhit = 2; }
+            else if (rdx * rbest > 1.0f - hx) { rbest = (1.0f - hx) * fast_rcp(rdx); rhit = 3; }
+            if (rdz * rbest > 2.6f - hz) { rbest = (2.6f - hz) * fast_rcp(rdz); rhit = 6; }
+
+            if (hit != 0) {
+                const float ocx = hx - s0x, ocy = hy - s0y, ocz = hz - s0z;
                 const float b = ocx * rdx + ocy * rdy + ocz * rdz;
-                const float c = ocx * ocx + ocy * ocy + ocz * ocz - r2;
-                const float d = b * b - c;
-                if (d > 0.0f) {
-                    const float t = -b - std::sqrt(d);
-                    if (t > 0.004f && t < rbest) { rbest = t; rhit = id; }
+                if (b < 0.0f) {
+                    const float d = b * b - (ocx * ocx + ocy * ocy + ocz * ocz - s0r2);
+                    if (d > 0.0f) { const float t = -b - d * fast_rsqrt(d); if (t > 0.004f && t < rbest) { rbest = t; rhit = 0; } }
                 }
-            };
-            if (hit != 0) rh(s0x, s0y, s0z, s0r2, 0);
-            if (hit != 1) rh(s1x, s1y, s1z, s1r2, 1);
-            if (rdx < -1e-4f) { const float t = (-1.0f - hx) / rdx; if (t > 0.004f && t < rbest) { rbest = t; rhit = 2; } }
-            if (rdx >  1e-4f) { const float t = ( 1.0f - hx) / rdx; if (t > 0.004f && t < rbest) { rbest = t; rhit = 3; } }
-            if (rdy >  1e-4f) { const float t = ( 1.0f - hy) / rdy; if (t > 0.004f && t < rbest) { rbest = t; rhit = 4; } }
-            if (rdy < -1e-4f) { const float t = (-1.0f - hy) / rdy; if (t > 0.004f && t < rbest) { rbest = t; rhit = 5; } }
-            if (rdz >  1e-4f) { const float t = ( 2.6f - hz) / rdz; if (t > 0.004f && t < rbest) { rbest = t; rhit = 6; } }
+            } else {
+                const float ocx = hx - s1x, ocy = hy - s1y, ocz = hz - s1z;
+                const float b = ocx * rdx + ocy * rdy + ocz * rdz;
+                if (b < 0.0f) {
+                    const float d = b * b - (ocx * ocx + ocy * ocy + ocz * ocz - s1r2);
+                    if (d > 0.0f) { const float t = -b - d * fast_rsqrt(d); if (t > 0.004f && t < rbest) { rbest = t; rhit = 1; } }
+                }
+            }
 
             const float rx = hx + rdx * rbest, rz = hz + rdz * rbest;
+            float rr, rg, rb;
             if (rhit == 5 && rx > -0.38f && rx < 0.38f && rz > 1.05f && rz < 1.75f) {
                 rr = rg = rb = 1.0f;
             } else if (rhit == 2) { rr = 0.86f; rg = 0.14f; rb = 0.12f; }
@@ -967,108 +1035,136 @@ void OpenGlSuite::renderCornellSlice(const raw_hw::StripGeom& g, int sy, int sh,
               else if (rhit == 0) { rr = 0.82f; rg = 0.86f; rb = 0.92f; }
               else if (rhit == 1) { rr = 0.94f; rg = 0.68f; rb = 0.22f; }
               else if (rhit == 4) {
-                  const bool chk = ((static_cast<int>(std::floor(rx * 3.0f)) ^ static_cast<int>(std::floor(rz * 3.0f))) & 1);
+                  const int chk = (static_cast<int>(rx * 3.0f + 16.0f) ^ static_cast<int>(rz * 3.0f + 16.0f)) & 1;
                   rr = rg = rb = chk ? 0.56f : 0.78f;
               } else { rr = 0.72f; rg = 0.72f; rb = 0.70f; }
 
-            // Direct light on specular ball.
             float lx = kLx - hx, ly = kLy - hy, lz = kLz - hz;
-            const float linv = 1.0f / std::sqrt(lx * lx + ly * ly + lz * lz);
+            const float linv = fast_rsqrt(lx * lx + ly * ly + lz * lz);
             lx *= linv; ly *= linv; lz *= linv;
-            const float diff = std::max(0.0f, nx * lx + ny * ly + nz * lz);
-            float hx_l = lx - dx, hy_l = ly - dy, hz_l = lz - dz;
-            const float hinv = 1.0f / std::sqrt(hx_l * hx_l + hy_l * hy_l + hz_l * hz_l);
+            float hx_l = lx - ndx, hy_l = ly - ndy, hz_l = lz - ndz;
+            const float hinv = fast_rsqrt(hx_l * hx_l + hy_l * hy_l + hz_l * hz_l);
             const float sp = std::max(0.0f, (nx * hx_l + ny * hy_l + nz * hz_l) * hinv);
             const float sp2 = sp * sp, sp4 = sp2 * sp2, spec = sp4 * sp4;
 
-            if (hit == 0) { // Pure chrome mirror
-                cr = rr * ar * 0.88f + spec;
-                cg = rg * ag * 0.88f + spec;
-                cb = rb * ab * 0.88f + spec;
-            } else { // Glossy gold
-                cr = ar * (0.20f + 0.62f * diff) + rr * 0.28f + spec;
-                cg = ag * (0.20f + 0.62f * diff) + rg * 0.28f + spec;
-                cb = ab * (0.20f + 0.62f * diff) + rb * 0.28f + spec;
+            if (hit == 0) {
+                cr = rr * 0.80f + spec;
+                cg = rg * 0.83f + spec;
+                cb = rb * 0.86f + spec;
+            } else {
+                const float diff = std::max(0.0f, nx * lx + ny * ly + nz * lz);
+                cr = 0.95f * (0.20f + 0.62f * diff) + rr * 0.28f + spec;
+                cg = 0.68f * (0.20f + 0.62f * diff) + rg * 0.28f + spec;
+                cb = 0.22f * (0.20f + 0.62f * diff) + rb * 0.28f + spec;
             }
-            return;
+        } else {
+            float nx = 0, ny = 0, nz = 0;
+            float ar = 0.85f, ag = 0.84f, ab = 0.80f;
+            if (hit == 2)      { nx =  1; ar = 0.86f; ag = 0.14f; ab = 0.12f; }
+            else if (hit == 3) { nx = -1; ar = 0.14f; ag = 0.84f; ab = 0.24f; }
+            else if (hit == 4) {
+                ny = -1;
+                if ((static_cast<int>(hx * 3.0f + 16.0f) ^ static_cast<int>(hz * 3.0f + 16.0f)) & 1) {
+                    ar = 0.62f; ag = 0.62f; ab = 0.60f;
+                }
+            } else if (hit == 5) ny = 1;
+            else nz = -1;
+
+            float lx = kLx - hx, ly = kLy - hy, lz = kLz - hz;
+            const float ldist2 = lx * lx + ly * ly + lz * lz;
+            const float linv = fast_rsqrt(ldist2);
+            const float ldist = ldist2 * linv;
+            lx *= linv; ly *= linv; lz *= linv;
+            const float ndotl = std::max(0.0f, nx * lx + ny * ly + nz * lz);
+            float shade = 0.22f;
+            if (ndotl > 0.0f && hit != 5) {
+                bool occluded = false;
+                // Sqrt-free algebraic occlusion test: t_near = -sb - sqrt(d) < ldist iff (-sb <= ldist) or (d > (-sb - ldist)^2).
+                const float oc0sx = hx - s0x, oc0sy = hy - s0y, oc0sz = hz - s0z;
+                const float sb0 = oc0sx * lx + oc0sy * ly + oc0sz * lz;
+                if (sb0 < 0.0f) {
+                    const float d = sb0 * sb0 - (oc0sx * oc0sx + oc0sy * oc0sy + oc0sz * oc0sz - s0r2);
+                    if (d > 0.0f) {
+                        const float excess = -sb0 - ldist;
+                        if (excess <= 0.0f || d > excess * excess) occluded = true;
+                    }
+                }
+                if (!occluded) {
+                    const float oc1sx = hx - s1x, oc1sy = hy - s1y, oc1sz = hz - s1z;
+                    const float sb1 = oc1sx * lx + oc1sy * ly + oc1sz * lz;
+                    if (sb1 < 0.0f) {
+                        const float d = sb1 * sb1 - (oc1sx * oc1sx + oc1sy * oc1sy + oc1sz * oc1sz - s1r2);
+                        if (d > 0.0f) {
+                            const float excess = -sb1 - ldist;
+                            if (excess <= 0.0f || d > excess * excess) occluded = true;
+                        }
+                    }
+                }
+                if (!occluded) shade += (ndotl * 2.1f) * fast_rcp(0.8f + ldist2 * 0.35f);
+            }
+            cr = ar * shade + std::max(0.0f, (1.0f - hx) * 0.04f);
+            cg = ag * shade + std::max(0.0f, (1.0f + hx) * 0.035f);
+            cb = ab * shade;
         }
 
-        // Diffuse Cornell lighting + hard shadow ray toward ceiling light.
-        float lx = kLx - hx, ly = kLy - hy, lz = kLz - hz;
-        const float ldist2 = lx * lx + ly * ly + lz * lz;
-        const float linv = 1.0f / std::sqrt(ldist2);
-        lx *= linv; ly *= linv; lz *= linv;
-        const float ndotl = std::max(0.0f, nx * lx + ny * ly + nz * lz);
-        float shade = 0.22f;
-        if (ndotl > 0.0f) {
-            bool occluded = false;
-            auto sh_hit = [&](float sx, float sy_s, float sz, float r2) {
-                const float ocx = hx - sx, ocy = hy - sy_s, ocz = hz - sz;
-                const float b = ocx * lx + ocy * ly + ocz * lz;
-                const float c = ocx * ocx + ocy * ocy + ocz * ocz - r2;
-                const float d = b * b - c;
-                if (d > 0.0f) {
-                    const float t = -b - std::sqrt(d);
-                    if (t > 0.005f && t * t < ldist2) occluded = true;
-                }
-            };
-            sh_hit(s0x, s0y, s0z, s0r2);
-            if (!occluded) sh_hit(s1x, s1y, s1z, s1r2);
-            if (!occluded) shade += (ndotl * 2.1f) / (0.8f + ldist2 * 0.35f);
-        }
-        // Subtle red/green color bleeding (radiosity fake for authentic Cornell look!).
-        const float bleed_r = std::max(0.0f, (1.0f - hx) * 0.08f);
-        const float bleed_g = std::max(0.0f, (1.0f + hx) * 0.07f);
-        cr = ar * shade + bleed_r * 0.5f;
-        cg = ag * shade + bleed_g * 0.5f;
-        cb = ab * shade;
+        const uint8_t r8 = static_cast<uint8_t>(std::min(255.0f, cr * 255.0f));
+        const uint8_t g8 = static_cast<uint8_t>(std::min(255.0f, cg * 255.0f));
+        const uint8_t b8 = static_cast<uint8_t>(std::min(255.0f, cb * 255.0f));
+        return rgb565be(r8, g8, b8);
     };
 
     for (int lr = 0; lr < sh; ++lr) {
         const int y = sy + lr;
+        uint16_t* row_dst = base + lr * g.w;
+        // Reuse even-row trace directly on odd rows -> 2x faster, exact 2x2 pixel blocks!
+        if ((y & 1) != 0 && lr > 0) {
+            std::memcpy(row_dst, row_dst - g.w, row_bytes);
+            continue;
+        }
+        const int dy_c = y - kCy;
+        const int dy_c2 = dy_c * dy_c;
         const float vy = ((y & ~1) - kCy) * (1.0f / 205.0f);
-        uint32_t* p32 = reinterpret_cast<uint32_t*>(base + lr * g.w);
+        const float vy2 = vy * vy;
+        // Hoist floor/ceiling ray distances ONCE per row!
+        const float t_fl = (vy >  1e-4f) ? df * fast_rcp(vy) : 1e9f;
+        const float t_ce = (vy < -1e-4f) ? dc * fast_rcp(vy) : 1e9f;
+        uint32_t* p32 = reinterpret_cast<uint32_t*>(row_dst);
         for (int i = 0; i < pairs; ++i) {
             const int x = g.x0 + (i << 1);
+            const int dx_c = x - kCx;
+            if (dx_c * dx_c + dy_c2 > 235 * 235) {
+                p32[i] = 0;
+                continue;
+            }
             const float vx = (x - kCx) * (1.0f / 205.0f);
-            float dx = vx * cy + sy_r;
-            float dy = vy;
-            float dz = -vx * sy_r + cy;
-            const float inv = 1.0f / std::sqrt(dx * dx + dy * dy + dz * dz);
-            dx *= inv; dy *= inv; dz *= inv;
-
-            float cr, cg, cb;
-            trace_box(ox0, oy0, oz0, dx, dy, dz, cr, cg, cb, true);
-            const uint8_t r8 = static_cast<uint8_t>(std::min(255.0f, cr * 255.0f));
-            const uint8_t g8 = static_cast<uint8_t>(std::min(255.0f, cg * 255.0f));
-            const uint8_t b8 = static_cast<uint8_t>(std::min(255.0f, cb * 255.0f));
-            p32[i] = pack2(rgb565be(r8, g8, b8));
+            const float dx = vx * cy + sy_r;
+            const float dz = -vx * sy_r + cy;
+            const float dir_len2 = dx * dx + vy2 + dz * dz;
+            p32[i] = pack2(trace_ray(dx, vy, dz, dir_len2, t_fl, t_ce));
         }
     }
 }
 
-void OpenGlSuite::renderTexCubeSlice(int core_idx, const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const
+void OpenGlSuite::renderTexCubeSlice(int, const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const
 {
-    uint16_t* zb = zbuf_[core_idx & 1];
-    const size_t bytes = static_cast<size_t>(g.w) * sh * sizeof(uint16_t);
-    std::memset(base, 0x00, bytes);
-    std::memset(zb,   0xFF, bytes);
+    std::memset(base, 0x00, static_cast<size_t>(g.w) * sh * sizeof(uint16_t));
     const int strip_end = sy + sh;
 
-    for (int i = 0; i < cube_vis_count_; ++i) {
+    for (int i = 0; i < cube_vis_count_ && i < 3; ++i) {
         const ProjCubeFace& f = cube_vis_[i];
         if (f.max_y < sy || f.min_y >= strip_end) continue;
-        const float w0 = 1.0f / f.rz[0], w1 = 1.0f / f.rz[1], w2 = 1.0f / f.rz[2], w3 = 1.0f / f.rz[3];
-        fill_tri_tex_bump_z(base, zb, g.x0, sy, g.w, sh,
+        const uint16_t* lit_tex = cube_lit_tex_ + i * 4096;
+        const float w0 = fast_rcp(f.rz[0]), w1 = fast_rcp(f.rz[1]), w2 = fast_rcp(f.rz[2]), w3 = fast_rcp(f.rz[3]);
+        fill_tri_tex_prelit(base, g.x0, sy, g.w, sh,
                             f.x[0], f.y[0], w0, f.u[0]*w0, f.v[0]*w0,
                             f.x[1], f.y[1], w1, f.u[1]*w1, f.v[1]*w1,
                             f.x[2], f.y[2], w2, f.u[2]*w2, f.v[2]*w2,
-                            cube_tex_, cube_nx_, cube_ny_, f.lx, f.ly, f.lz);
-        fill_tri_tex_bump_z(base, zb, g.x0, sy, g.w, sh,
+                            lit_tex);
+        fill_tri_tex_prelit(base, g.x0, sy, g.w, sh,
                             f.x[0], f.y[0], w0, f.u[0]*w0, f.v[0]*w0,
                             f.x[2], f.y[2], w2, f.u[2]*w2, f.v[2]*w2,
                             f.x[3], f.y[3], w3, f.u[3]*w3, f.v[3]*w3,
-                            cube_tex_, cube_nx_, cube_ny_, f.lx, f.ly, f.lz);
+                            lit_tex);
     }
 }
 

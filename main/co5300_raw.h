@@ -135,6 +135,8 @@ private:
     Slot slots_[kRingSlots]{};
 
     uint32_t next_strip_seq_ = 0;
+    int16_t last_caset_x0_ = -1;
+    int16_t last_caset_w_ = -1;
     uint32_t last_te_edges_ = 0;
     uint64_t last_te_sample_us_ = 0;
 

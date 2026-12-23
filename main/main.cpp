@@ -18,6 +18,7 @@ constexpr const char* kTag = "OPENGL_SUITE";
 struct WorkerJob {
     const glx::OpenGlSuite* engine = nullptr;
     glx::SceneId scene = glx::SceneId::GlxGears;
+    bool prep_mode = false;
     raw_hw::StripGeom geom{};
     int row_begin = 0;
     int row_end = 0;
@@ -29,6 +30,7 @@ WorkerJob g_job{};
 std::atomic<uint32_t> g_job_seq{0};
 std::atomic<uint32_t> g_job_done{0};
 std::atomic<uint32_t> g_core1_us{0};
+std::atomic<bool> g_worker_parked{false};
 TaskHandle_t g_worker_task = nullptr;
 
 void worker_entry(void*)
@@ -36,13 +38,17 @@ void worker_entry(void*)
     uint32_t seen = 0;
     int idle_spins = 0;
     while (true) {
-        const uint32_t seq = g_job_seq.load(std::memory_order_acquire);
+        const uint32_t seq = g_job_seq.load(std::memory_order_seq_cst);
         if (seq == seen) {
             if (idle_spins < 8000) {
                 ++idle_spins;
                 __asm__ __volatile__("nop");
             } else {
-                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
+                g_worker_parked.store(true, std::memory_order_seq_cst);
+                if (g_job_seq.load(std::memory_order_seq_cst) == seen) {
+                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
+                }
+                g_worker_parked.store(false, std::memory_order_relaxed);
                 idle_spins = 0;
             }
             continue;
@@ -50,7 +56,11 @@ void worker_entry(void*)
         idle_spins = 0;
         seen = seq;
         const int64_t t0 = esp_timer_get_time();
-        g_job.engine->renderSlice(g_job.scene, 1, g_job.geom, g_job.row_begin, g_job.row_end, g_job.dst, *g_job.hud);
+        if (g_job.prep_mode) {
+            g_job.engine->prepParallelSlice(g_job.scene, 1);
+        } else {
+            g_job.engine->renderSlice(g_job.scene, 1, g_job.geom, g_job.row_begin, g_job.row_end, g_job.dst, *g_job.hud);
+        }
         g_core1_us.fetch_add(static_cast<uint32_t>(esp_timer_get_time() - t0), std::memory_order_relaxed);
         g_job_done.store(seen, std::memory_order_release);
     }
@@ -110,6 +120,22 @@ extern "C" void app_main(void)
 
         const auto ev = hw.pollInput(frame_start, touch);
         constexpr uint8_t count = static_cast<uint8_t>(glx::SceneId::Count);
+#ifdef BENCH_AUTOSWEEP
+        static uint64_t sweep_t = 0;
+        if (sweep_t == 0) sweep_t = frame_start;
+        if (frame_start - sweep_t >= 3500000ULL) {
+            sweep_t = frame_start;
+            scene = static_cast<glx::SceneId>((static_cast<uint8_t>(scene) + 1) % count);
+            hud.scene_name = glx::sceneName(scene);
+            hud.refreshStrings(engine.metricValue(scene), scene);
+            user_rotated = false;
+            rotx = 20.0f; roty = 30.0f; rotz = 0.0f;
+            win_1s_us = frame_start; win_1s_frames = 0; win_1s_cpu_us = 0; win_1s_wait_us = 0;
+            win_5s_us = frame_start; win_5s_frames = 0;
+            g_core1_us.store(0, std::memory_order_relaxed);
+            ESP_LOGI(kTag, "[SWEEP] -> %s", hud.scene_name);
+        }
+#endif
         if (ev == raw_hw::InputEvent::PrevScene) {
             scene = static_cast<glx::SceneId>((static_cast<uint8_t>(scene) + count - 1) % count);
             hud.scene_name = glx::sceneName(scene);
@@ -149,25 +175,38 @@ extern "C" void app_main(void)
 
         const int64_t t_prep = esp_timer_get_time();
         engine.prepareFrame(scene, dt, rotx, roty, rotz);
+        if (engine.needsParallelPrep(scene)) {
+            g_job.engine = &engine;
+            g_job.scene = scene;
+            g_job.prep_mode = true;
+            const uint32_t seq = g_job_seq.fetch_add(1, std::memory_order_seq_cst) + 1;
+            if (g_worker_parked.load(std::memory_order_seq_cst)) xTaskNotifyGive(g_worker_task);
+            engine.prepParallelSlice(scene, 0);
+            while (g_job_done.load(std::memory_order_acquire) != seq) {
+                __asm__ __volatile__("nop");
+            }
+        }
         uint64_t cpu_us = static_cast<uint64_t>(esp_timer_get_time() - t_prep);
 
         for (int s = 0; s < raw_hw::kNumStrips; ++s) {
             const int slot = hw.nextSlot();
             uint16_t* dst = hw.acquireSlot(slot, dma_wait_us);
             const auto& g = hw.strip(s);
-            const int mid = g.h / 2;
+            // Keep Cornell RT split even-aligned (16 vs 18) so Core 1 never re-traces an odd row!
+            const int mid = (scene == glx::SceneId::CornellRt) ? ((g.h / 2) & ~1) : (g.h / 2);
 
             const int64_t t_rast = esp_timer_get_time();
             if (mid > 0) {
                 g_job.engine = &engine;
                 g_job.scene = scene;
+                g_job.prep_mode = false;
                 g_job.geom = g;
                 g_job.row_begin = mid;
                 g_job.row_end = g.h;
                 g_job.dst = dst;
                 g_job.hud = &hud;
-                const uint32_t seq = g_job_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
-                xTaskNotifyGive(g_worker_task);
+                const uint32_t seq = g_job_seq.fetch_add(1, std::memory_order_seq_cst) + 1;
+                if (g_worker_parked.load(std::memory_order_seq_cst)) xTaskNotifyGive(g_worker_task);
 
                 engine.renderSlice(scene, 0, g, 0, mid, dst, hud);
 

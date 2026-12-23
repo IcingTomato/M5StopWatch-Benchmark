@@ -488,8 +488,8 @@ bool Co5300Raw::initSpi(int spi_clock_hz)
     dev_cfg.mode = 0;
     dev_cfg.clock_speed_hz = spi_clock_hz;
     dev_cfg.spics_io_num = kPinCs;
-    dev_cfg.cs_ena_pretrans = 4;  // 50 ns CS setup before 80 MHz QSPI bursts
-    dev_cfg.cs_ena_posttrans = 4; // 50 ns CS hold after each command/strip
+    dev_cfg.cs_ena_pretrans = 4;  // 50 ns CS setup (artifact-free left edges @ 80 MHz)
+    dev_cfg.cs_ena_posttrans = 4; // 50 ns CS hold
     dev_cfg.flags = SPI_DEVICE_HALFDUPLEX;
     dev_cfg.queue_size = kRingSlots * 3 + 2;
 
@@ -659,15 +659,23 @@ void Co5300Raw::submitStrip(int slot_idx, int strip_idx)
 
     auto spi = static_cast<spi_device_handle_t>(spi_dev_);
 
-    slot.caset = {};
-    slot.caset.flags = SPI_TRANS_USE_TXDATA;
-    slot.caset.cmd = 0x02;
-    slot.caset.addr = 0x002A00;
-    slot.caset.length = 32;
-    slot.caset.tx_data[0] = static_cast<uint8_t>(xs >> 8);
-    slot.caset.tx_data[1] = static_cast<uint8_t>(xs & 0xFFu);
-    slot.caset.tx_data[2] = static_cast<uint8_t>(xe >> 8);
-    slot.caset.tx_data[3] = static_cast<uint8_t>(xe & 0xFFu);
+    const bool need_caset = (g.x0 != last_caset_x0_ || g.w != last_caset_w_);
+    int count = 0;
+    if (need_caset) {
+        slot.caset = {};
+        slot.caset.flags = SPI_TRANS_USE_TXDATA;
+        slot.caset.cmd = 0x02;
+        slot.caset.addr = 0x002A00;
+        slot.caset.length = 32;
+        slot.caset.tx_data[0] = static_cast<uint8_t>(xs >> 8);
+        slot.caset.tx_data[1] = static_cast<uint8_t>(xs & 0xFFu);
+        slot.caset.tx_data[2] = static_cast<uint8_t>(xe >> 8);
+        slot.caset.tx_data[3] = static_cast<uint8_t>(xe & 0xFFu);
+        spi_device_queue_trans(spi, &slot.caset, portMAX_DELAY);
+        last_caset_x0_ = g.x0;
+        last_caset_w_ = g.w;
+        ++count;
+    }
 
     slot.raset = {};
     slot.raset.flags = SPI_TRANS_USE_TXDATA;
@@ -686,10 +694,9 @@ void Co5300Raw::submitStrip(int slot_idx, int strip_idx)
     slot.ramwr.length = static_cast<size_t>(g.w) * static_cast<size_t>(g.h) * 16u;
     slot.ramwr.tx_buffer = slot.pixels;
 
-    spi_device_queue_trans(spi, &slot.caset, portMAX_DELAY);
     spi_device_queue_trans(spi, &slot.raset, portMAX_DELAY);
     spi_device_queue_trans(spi, &slot.ramwr, portMAX_DELAY);
-    slot.pending = 3;
+    slot.pending = count + 2;
 }
 
 void Co5300Raw::drainAll(uint32_t& out_drain_us)
@@ -707,6 +714,8 @@ void Co5300Raw::drainAll(uint32_t& out_drain_us)
     }
     for (int i = 0; i < kRingSlots; ++i) slots_[i].pending = 0;
     next_strip_seq_ = 0;
+    last_caset_x0_ = -1;
+    last_caset_w_ = -1;
     out_drain_us += static_cast<uint32_t>(esp_timer_get_time() - t0);
 }
 
