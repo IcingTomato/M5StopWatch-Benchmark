@@ -39,7 +39,7 @@ Raw 4-line 80 MHz QIO payload ceiling is `40.0 MB/s` (`365,120 B` → `9.13 ms` 
 2. **`UTAH TEAPOT`** — Lathe body + lid/knob + Bézier spout/handle with beveled spout rim & recessed dark mouth cap, exact 2D perspective backface culling, `GL_SMOOTH` Gouraud shading + 16-bit Z-buffer
 3. **`CORNELL RT`** — Dual-core real-time ray-traced Cornell Box (`2×2` pixel blocks, even-aligned Core 0/1 split, unnormalized primary rays, multiplication-guarded wall tests, sqrt-free shadow occlusion, mirror + gold spheres)
 4. **`TEX+BUMP CUBE`** — Perspective-correct `(u/z, v/z, 1/z)` rotating cube with exact perspective backface culling, dual-core pre-lit `64×64` tangent-space bump-mapped textures
-5. **`STANFORD BUNNY`** — Low-poly sculpted sitting bunny (pear body, haunches, head, fluffy tail, paws, capped curved ears) sharing the teapot mesh pool (`0` extra mesh SRAM), porcelain Gouraud shading
+5. **`STANFORD BUNNY`** — Official 1994 Stanford 3D Scanning Repository `bun_zipper.obj` (Garland-Heckbert QEM decimated to `536` verts / `1,049` tris in Flash `rodata`, `0` extra mesh SRAM), porcelain Gouraud shading
 6. **`METABALLS`** — 4 orbiting liquid chrome SDF blobs on a tight-bbox `2×2` even-aligned grid reflecting a shared `64×64` studio Chrome MatCap
 7. **`TORUS KNOT`** — 3D `(p=2, q=3)` trefoil knot built with a twist-free parallel-transport frame (`880` tris, shared mesh pool) using constant-slope `fill_tri_matcap_z` studio Chrome reflection
 8. **`NEON TUNNEL`** — Receding Tron-style cyan/magenta perspective wireframe tunnel (ring vertices precomputed once/frame, touch-drag bends the tunnel!)

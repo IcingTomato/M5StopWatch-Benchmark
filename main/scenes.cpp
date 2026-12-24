@@ -1,4 +1,5 @@
 #include "scenes.h"
+#include "bunny_data.h"
 #include "hud_font.h"
 
 #include <esp_heap_caps.h>
@@ -993,8 +994,8 @@ void OpenGlSuite::buildMatCap()
 
 void OpenGlSuite::buildBunny()
 {
-    tp_vert_count_ = 0;
-    tp_tri_count_ = 0;
+    tp_vert_count_ = bunny_data::kVertCount;
+    tp_tri_count_  = bunny_data::kTriCount;
 
     // Alabaster ceramic pearl-ivory Gouraud LUT (cool shadow, warm ivory midtone, crisp sheen).
     for (int i = 0; i < 64; ++i) {
@@ -1008,93 +1009,22 @@ void OpenGlSuite::buildBunny()
         tp_shade_lut_[i] = rgb565be(r, g, b);
     }
 
-    auto add_v = [&](float x, float y, float z) -> uint16_t {
-        if (tp_vert_count_ >= kMaxTeapotVerts) return 0;
-        tp_pos_[tp_vert_count_] = {x, -y, z}; // +Y up -> screen +Y down
-        tp_nrm_[tp_vert_count_] = {0, 0, 0};
-        return static_cast<uint16_t>(tp_vert_count_++);
-    };
-    auto add_t = [&](uint16_t a, uint16_t b, uint16_t c) {
-        if (tp_tri_count_ >= kMaxTeapotTris) return;
-        tp_idx_[tp_tri_count_++] = {a, b, c};
-    };
-    auto add_ellipsoid = [&](float cx, float cy, float cz, float rx, float ry, float rz,
-                             int rings, int segs, float haunch = 0.0f, float tilt_x = 0.0f) {
-        const uint16_t base = tp_vert_count_;
-        const float ct = std::cos(tilt_x), st = std::sin(tilt_x);
-        for (int ri = 0; ri < rings; ++ri) {
-            const float phi = -kPi * 0.48f + (ri / static_cast<float>(rings - 1)) * (kPi * 0.96f);
-            const float cp = std::cos(phi), sp = std::sin(phi);
-            for (int si = 0; si < segs; ++si) {
-                const float th = si * (2.0f * kPi / segs);
-                float lx = rx * cp * std::cos(th);
-                float ly = ry * sp;
-                float lz = rz * cp * std::sin(th);
-                if (haunch != 0.0f && lz > 0.0f && ly < 0.25f) {
-                    const float hb = haunch * lz * (0.25f - ly);
-                    lx *= 1.0f + hb * 0.65f;
-                    ly -= hb * 0.14f;
-                }
-                if (ly < -ry * 0.72f && haunch != 0.0f) ly = -ry * 0.72f; // flat seated bottom
-                const float ty = ly * ct - lz * st;
-                const float tz = ly * st + lz * ct;
-                add_v(cx + lx, cy + ty, cz + tz);
-            }
-        }
-        for (int ri = 0; ri < rings - 1; ++ri) {
-            for (int si = 0; si < segs; ++si) {
-                const int s1 = (si + 1) % segs;
-                const uint16_t a = base + ri * segs + si;
-                const uint16_t b = base + ri * segs + s1;
-                const uint16_t c = base + (ri + 1) * segs + s1;
-                const uint16_t d = base + (ri + 1) * segs + si;
-                add_t(a, b, c);
-                add_t(a, c, d);
-            }
-        }
-    };
-    auto add_ear = [&](float bx, float by, float bz, float splay_x, float sweep_z, float len) {
-        const uint16_t base = tp_vert_count_;
-        constexpr int kRings = 7, kSegs = 8;
-        for (int ri = 0; ri < kRings; ++ri) {
-            const float t = ri / static_cast<float>(kRings - 1);
-            const float cx = bx + splay_x * t * t;
-            const float cy = by + len * (t - 0.10f * t * t);
-            const float cz = bz + sweep_z * (0.35f * t + 0.85f * t * t);
-            const float width = (0.175f + 0.035f * std::sin(t * kPi)) * (1.0f - 0.36f * t * t);
-            const float thick = (0.110f + 0.025f * std::sin(t * kPi)) * (1.0f - 0.34f * t * t);
-            for (int si = 0; si < kSegs; ++si) {
-                const float a = si * (2.0f * kPi / kSegs);
-                add_v(cx + width * std::cos(a), cy, cz + thick * std::sin(a));
-            }
-        }
-        const uint16_t tip_v = add_v(bx + splay_x, by + len * 0.92f, bz + sweep_z * 1.22f);
-        for (int ri = 0; ri < kRings - 1; ++ri) {
-            for (int si = 0; si < kSegs; ++si) {
-                const int s1 = (si + 1) % kSegs;
-                const uint16_t a = base + ri * kSegs + si;
-                const uint16_t b = base + ri * kSegs + s1;
-                const uint16_t c = base + (ri + 1) * kSegs + s1;
-                const uint16_t d = base + (ri + 1) * kSegs + si;
-                add_t(a, b, c);
-                add_t(a, c, d);
-            }
-        }
-        const uint16_t last_ring = static_cast<uint16_t>(base + (kRings - 1) * kSegs);
-        for (int si = 0; si < kSegs; ++si) {
-            const int s1 = (si + 1) % kSegs;
-            add_t(last_ring + si, last_ring + s1, tip_v);
-        }
-    };
-
-    // Sculpted sitting Stanford Bunny silhouette (~380 verts, ~720 outward-wound tris):
-    add_ellipsoid(0.0f, -0.22f,  0.14f, 0.72f, 0.66f, 0.90f, 10, 14, 0.68f, 0.22f); // pear body + haunches
-    add_ellipsoid(0.0f,  0.34f, -0.58f, 0.44f, 0.40f, 0.54f,  9, 12, 0.0f, -0.18f); // head + snout
-    add_ellipsoid(0.0f, -0.34f,  1.04f, 0.25f, 0.24f, 0.25f,  6,  8);               // fluffy cotton tail
-    add_ellipsoid(-0.26f,-0.62f,-0.60f, 0.16f, 0.12f, 0.26f,  5,  7);               // front left paw
-    add_ellipsoid( 0.26f,-0.62f,-0.60f, 0.16f, 0.12f, 0.26f,  5,  7);               // front right paw
-    add_ear(-0.18f, 0.60f, -0.44f, -0.16f, 0.68f, 0.94f);                           // upright left ear
-    add_ear( 0.19f, 0.58f, -0.42f,  0.26f, 0.88f, 0.88f);                           // swept-back right ear
+    // Load official 1994 Stanford bun_zipper.obj (QEM-decimated to 536 verts / 1049 tris in Flash rodata).
+    for (int i = 0; i < tp_vert_count_; ++i) {
+        tp_pos_[i] = {
+            bunny_data::kVerts[i * 3 + 0] * (1.0f / 1024.0f),
+            bunny_data::kVerts[i * 3 + 1] * (1.0f / 1024.0f),
+            bunny_data::kVerts[i * 3 + 2] * (1.0f / 1024.0f),
+        };
+        tp_nrm_[i] = {0.0f, 0.0f, 0.0f};
+    }
+    for (int i = 0; i < tp_tri_count_; ++i) {
+        tp_idx_[i] = {
+            bunny_data::kTris[i * 3 + 0],
+            bunny_data::kTris[i * 3 + 1],
+            bunny_data::kTris[i * 3 + 2],
+        };
+    }
 
     // Smooth area-weighted vertex normals
     for (int i = 0; i < tp_tri_count_; ++i) {
