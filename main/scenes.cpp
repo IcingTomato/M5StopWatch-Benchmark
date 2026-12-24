@@ -56,60 +56,13 @@ inline float fast_rsqrt(float x)
     return y * (1.5f - xhalf * y * y);
 }
 
-// 4x4 ordered Bayer matrix (0..15) — turns RGB565 5/6/5-bit into smooth 24-bit-like gradients at ~327 PPI!
-static constexpr uint8_t kBayer4[16] = {
-     0,  8,  2, 10,
-    12,  4, 14,  6,
-     3, 11,  1,  9,
-    15,  7, 13,  5,
-};
+// 2x2 ordered Bayer thresholds (0..3) — high-frequency pattern turns RGB565 into silky 124/252/124-level gradients
+// with ZERO per-pixel floating-point math (single table load per pixel!).
+static constexpr uint8_t kBayer2[4] = {0, 2, 3, 1};
 
-inline void eval_gear_rgb(float cr, float cg, float cb, float ldot, float& rf, float& gf, float& bf)
-{
-    // Soft wrapped terminator + smooth quadratic sheen (no cliff at ldot=0, no kink at ldot=0.80).
-    const float wrap = std::clamp((ldot + 0.25f) * 0.8f, 0.0f, 1.0f);
-    const float pos  = std::max(0.0f, ldot);
-    const float diff = 0.16f + 0.84f * wrap;
-    const float spec = pos * pos * 0.10f;
-    rf = std::min(1.0f, cr * diff + spec);
-    gf = std::min(1.0f, cg * diff + spec);
-    bf = std::min(1.0f, cb * diff + spec);
-}
-
-inline uint16_t dither_rgb565be(float rf, float gf, float bf, int x, int y)
-{
-    const uint8_t th = kBayer4[((y & 3) << 2) | (x & 3)];
-    const float rq = rf * 31.0f, gq = gf * 63.0f, bq = bf * 31.0f;
-    const int ri = static_cast<int>(rq), gi = static_cast<int>(gq), bi = static_cast<int>(bq);
-    const int r5 = std::min(31, ri + (static_cast<int>((rq - ri) * 16.0f) > th));
-    const int g6 = std::min(63, gi + (static_cast<int>((gq - gi) * 16.0f) > th));
-    const int b5 = std::min(31, bi + (static_cast<int>((bq - bi) * 16.0f) > th));
-    const uint16_t c = static_cast<uint16_t>((r5 << 11) | (g6 << 5) | b5);
-    return static_cast<uint16_t>((c >> 8) | (c << 8));
-}
-
-inline void build_dither_tile(uint16_t* out16, float cr, float cg, float cb, float ldot)
-{
-    float rf, gf, bf;
-    eval_gear_rgb(cr, cg, cb, ldot, rf, gf, bf);
-    const float rq = rf * 31.0f, gq = gf * 63.0f, bq = bf * 31.0f;
-    const int ri = static_cast<int>(rq), gi = static_cast<int>(gq), bi = static_cast<int>(bq);
-    const int rr = static_cast<int>((rq - ri) * 16.0f);
-    const int gr = static_cast<int>((gq - gi) * 16.0f);
-    const int br = static_cast<int>((bq - bi) * 16.0f);
-    for (int k = 0; k < 16; ++k) {
-        const uint8_t th = kBayer4[k];
-        const int r5 = std::min(31, ri + (rr > th));
-        const int g6 = std::min(63, gi + (gr > th));
-        const int b5 = std::min(31, bi + (br > th));
-        const uint16_t c = static_cast<uint16_t>((r5 << 11) | (g6 << 5) | b5);
-        out16[k] = static_cast<uint16_t>((c >> 8) | (c << 8));
-    }
-}
-
-inline void fill_tri_z_dither(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, int sh,
-                              int x0, int y0, int z0, int x1, int y1, int z1, int x2, int y2, int z2,
-                              const uint16_t* tile16)
+inline void fill_tri_z_dither2(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, int sh,
+                               int x0, int y0, int z0, int x1, int y1, int z1, int x2, int y2, int z2,
+                               uint16_t c00, uint16_t c01, uint16_t c10, uint16_t c11)
 {
     if (y0 > y1) { std::swap(y0, y1); std::swap(x0, x1); std::swap(z0, z1); }
     if (y1 > y2) { std::swap(y1, y2); std::swap(x1, x2); std::swap(z1, z2); }
@@ -142,10 +95,14 @@ inline void fill_tri_z_dither(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int
         const int off = (y - sy) * sw + (l - sx);
         uint16_t* p = dst + off;
         uint16_t* zp = zbuf + off;
-        const uint16_t* trow = tile16 + ((y & 3) << 2);
+        const uint16_t ce = (y & 1) ? c10 : c00;
+        const uint16_t co = (y & 1) ? c11 : c01;
+        uint16_t cur = (l & 1) ? co : ce;
+        uint16_t nxt = (l & 1) ? ce : co;
         for (int x = l; x <= r; ++x) {
             const uint16_t z16 = static_cast<uint16_t>(z_cur >> 10);
-            if (z16 < *zp) { *zp = z16; *p = trow[x & 3]; }
+            if (z16 < *zp) { *zp = z16; *p = cur; }
+            std::swap(cur, nxt);
             ++p; ++zp; z_cur += dz_dx;
         }
     };
@@ -193,12 +150,12 @@ inline void fill_tri_z_dither(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int
     }
 }
 
-// Smooth 256-level Gouraud Z-buffered triangle with 4x4 Bayer dithering (used for gear bores, tips & valleys).
-inline void fill_tri_gouraud_z_dither(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, int sh,
-                                      int x0, int y0, int z0, int s0,
-                                      int x1, int y1, int z1, int s1,
-                                      int x2, int y2, int z2, int s2,
-                                      float cr, float cg, float cb)
+// Smooth 256-level Gouraud Z-buffered triangle with zero-math 2x2 Bayer LUT (1 load per pixel!).
+inline void fill_tri_gouraud_z_dither2(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, int sh,
+                                       int x0, int y0, int z0, int s0,
+                                       int x1, int y1, int z1, int s1,
+                                       int x2, int y2, int z2, int s2,
+                                       const uint16_t* gear_lut4x256)
 {
     if (y0 > y1) { std::swap(y0, y1); std::swap(x0, x1); std::swap(z0, z1); std::swap(s0, s1); }
     if (y1 > y2) { std::swap(y1, y2); std::swap(x1, x2); std::swap(z1, z2); std::swap(s1, s2); }
@@ -239,15 +196,15 @@ inline void fill_tri_gouraud_z_dither(uint16_t* dst, uint16_t* zbuf, int sx, int
         const int off = (y - sy) * sw + (l - sx);
         uint16_t* p = dst + off;
         uint16_t* zp = zbuf + off;
+        const uint16_t* p0 = gear_lut4x256 + ((y & 1) << 9);
+        const uint16_t* p1 = p0 + 256;
         for (int x = l; x <= r; ++x) {
             const uint16_t z16 = static_cast<uint16_t>(z_cur >> 10);
             if (z16 < *zp) {
                 *zp = z16;
-                // Map s (0..255) back to ldot (-0.25..1.0) continuously.
-                const float ldot = -0.25f + static_cast<float>(std::clamp<int>(s_cur >> 12, 0, 255)) * (1.25f / 255.0f);
-                float rf, gf, bf;
-                eval_gear_rgb(cr, cg, cb, ldot, rf, gf, bf);
-                *p = dither_rgb565be(rf, gf, bf, x, y);
+                int idx = s_cur >> 12;
+                if (idx < 0) idx = 0; else if (idx > 255) idx = 255;
+                *p = (x & 1) ? p1[idx] : p0[idx];
             }
             ++p; ++zp; z_cur += dz_dx; s_cur += ds_dx;
         }
@@ -536,8 +493,8 @@ bool OpenGlSuite::init()
     tp_nrm_   = static_cast<Vec3*>(heap_caps_malloc(sizeof(Vec3) * kMaxTeapotVerts, caps));
     tp_idx_       = static_cast<TeapotTri*>(heap_caps_malloc(sizeof(TeapotTri) * kMaxTeapotTris, caps));
     cube_lit_tex_ = static_cast<uint16_t*>(heap_caps_malloc(3 * 64 * 64 * sizeof(uint16_t), caps));
-    gear_tiles_   = static_cast<uint16_t*>(heap_caps_malloc(kMaxGearTiles * 16 * sizeof(uint16_t), caps));
-    if (!zbuf_[0] || !zbuf_[1] || !vis_tris_ || !tp_pos_ || !tp_nrm_ || !tp_idx_ || !cube_lit_tex_ || !gear_tiles_) return false;
+    gear_lut_     = static_cast<uint16_t*>(heap_caps_malloc(kGearCount * 4 * 256 * sizeof(uint16_t), caps));
+    if (!zbuf_[0] || !zbuf_[1] || !vis_tris_ || !tp_pos_ || !tp_nrm_ || !tp_idx_ || !cube_lit_tex_ || !gear_lut_) return false;
 
     g_inv_span_q16[0] = 0;
     for (int i = 1; i < 512; ++i) g_inv_span_q16[i] = 65536u / static_cast<uint32_t>(i);
@@ -562,19 +519,42 @@ void OpenGlSuite::bakeGear(int idx, float inner_r, float outer_r, float width, i
 {
     GearMesh& gm = gears_[idx];
     gm.pos_x = px; gm.pos_y = py; gm.pos_z = pz;
-    gm.cr = cr; gm.cg = cg; gm.cb = cb;
+    gm.inner_r = inner_r;
     gm.speed = speed; gm.phase_rad = phase_deg * kDeg2Rad; gm.quad_count = 0;
+
+    // Precompute 4-phase 2x2 Bayer RGB565be LUT (256 wrapped shade steps, zero float per pixel!).
+    uint16_t* lut = gear_lut_ + idx * 1024;
+    for (int s = 0; s < 256; ++s) {
+        const float wrap = static_cast<float>(s) / 255.0f;
+        const float ldot = -0.25f + wrap * 1.25f;
+        const float pos  = std::max(0.0f, ldot);
+        const float diff = 0.16f + 0.84f * wrap;
+        const float spec = pos * pos * 0.10f;
+        const float rq = std::min(1.0f, cr * diff + spec) * 31.0f;
+        const float gq = std::min(1.0f, cg * diff + spec) * 63.0f;
+        const float bq = std::min(1.0f, cb * diff + spec) * 31.0f;
+        const int ri = static_cast<int>(rq), gi = static_cast<int>(gq), bi = static_cast<int>(bq);
+        const int rr = static_cast<int>((rq - ri) * 4.0f);
+        const int gr = static_cast<int>((gq - gi) * 4.0f);
+        const int br = static_cast<int>((bq - bi) * 4.0f);
+        for (int ph = 0; ph < 4; ++ph) {
+            const uint8_t th = kBayer2[ph];
+            const int r5 = std::min(31, ri + (rr > th));
+            const int g6 = std::min(63, gi + (gr > th));
+            const int b5 = std::min(31, bi + (br > th));
+            const uint16_t c = static_cast<uint16_t>((r5 << 11) | (g6 << 5) | b5);
+            lut[(ph << 8) | s] = static_cast<uint16_t>((c >> 8) | (c << 8));
+        }
+    }
 
     const float r0 = inner_r, r1 = outer_r - tooth_depth * 0.5f, r2 = outer_r + tooth_depth * 0.5f;
     const float zf = -width * 0.5f, zb = width * 0.5f;
     const float da = (2.0f * kPi / teeth) * 0.25f;
 
-    auto add_quad = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2, const Vec3& p3, const Vec3& n,
-                        uint8_t smooth = 0, const Vec3& vn0 = {}, const Vec3& vn1 = {}, const Vec3& vn2 = {}, const Vec3& vn3 = {}) {
+    auto add_quad = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2, const Vec3& p3, const Vec3& n, uint8_t smooth = 0) {
         if (gm.quad_count >= kMaxQuadsGear) return;
         LocalQuad& q = gm.quads[gm.quad_count++];
         q.p[0] = p0; q.p[1] = p1; q.p[2] = p2; q.p[3] = p3; q.n = n; q.smooth = smooth;
-        q.vn[0] = vn0; q.vn[1] = vn1; q.vn[2] = vn2; q.vn[3] = vn3;
     };
 
     for (int i = 0; i < teeth; ++i) {
@@ -591,27 +571,19 @@ void OpenGlSuite::bakeGear(int idx, float inner_r, float outer_r, float width, i
         add_quad({r0*c4,r0*s4,zb},{r1*c4,r1*s4,zb},{r1*c0,r1*s0,zb},{r0*c0,r0*s0,zb},{0,0, 1});
         add_quad({r1*c3,r1*s3,zb},{r2*c2,r2*s2,zb},{r2*c1,r2*s1,zb},{r1*c0,r1*s0,zb},{0,0, 1});
 
-        auto add_wall = [&](float x0, float y0, float x1, float y1, bool radial_smooth = false,
-                            float ca0 = 0, float sa0 = 0, float ca1 = 0, float sa1 = 0) {
+        auto add_wall = [&](float x0, float y0, float x1, float y1, uint8_t smooth = 0) {
             const float ex = x1 - x0, ey = y1 - y0;
             const float inv = 1.0f / std::max(1e-4f, std::sqrt(ex * ex + ey * ey));
-            const Vec3 fn = {ey * inv, -ex * inv, 0};
-            if (radial_smooth) {
-                const Vec3 n0 = {ca0, sa0, 0}, n1 = {ca1, sa1, 0};
-                add_quad({x0,y0,zf},{x1,y1,zf},{x1,y1,zb},{x0,y0,zb}, fn, 1, n0, n1, n1, n0);
-            } else {
-                add_quad({x0,y0,zf},{x1,y1,zf},{x1,y1,zb},{x0,y0,zb}, fn);
-            }
+            add_quad({x0,y0,zf},{x1,y1,zf},{x1,y1,zb},{x0,y0,zb}, {ey * inv, -ex * inv, 0}, smooth);
         };
         add_wall(r1*c0,r1*s0,r2*c1,r2*s1);
-        add_wall(r2*c1,r2*s1,r2*c2,r2*s2, true, c1, s1, c2, s2); // smooth curved tooth tip
+        add_wall(r2*c1,r2*s1,r2*c2,r2*s2, 2); // smooth curved tooth tip
         add_wall(r2*c2,r2*s2,r1*c3,r1*s3);
-        add_wall(r1*c3,r1*s3,r1*c4,r1*s4, true, c3, s3, c4, s4); // smooth curved root valley
+        add_wall(r1*c3,r1*s3,r1*c4,r1*s4, 3); // smooth curved root valley
 
         const float am = 0.5f * (a0 + a4);
-        const Vec3 ib0 = {-c0, -s0, 0}, ib1 = {-c4, -s4, 0};
         add_quad({r0*c0,r0*s0,zf},{r0*c0,r0*s0,zb},{r0*c4,r0*s4,zb},{r0*c4,r0*s4,zf},
-                 {-std::cos(am),-std::sin(am),0}, 1, ib0, ib0, ib1, ib1);
+                 {-std::cos(am),-std::sin(am),0}, 1);
     }
 }
 
@@ -819,7 +791,6 @@ void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz
 
     constexpr float cam_dist = 20.5f, focal = 515.0f, off_x = 0.55f, off_y = -0.35f;
     vis_tri_count_ = 0;
-    int tile_count = 0;
 
     for (int gi = 0; gi < kGearCount; ++gi) {
         const auto& gm = gears_[gi];
@@ -832,9 +803,20 @@ void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz
         const float tx = c00 * px + c01 * py + c02 * pz;
         const float ty = c10 * px + c11 * py + c12 * pz;
         const float tz = c20 * px + c21 * py + c22 * pz + cam_dist;
+        const float r_tip  = (gi == 0) ? 4.35f : 2.35f;
+        const float r_root = (gi == 0) ? 3.65f : 1.65f;
+        const float inv_r0 = -1.0f / gm.inner_r;
+        const float inv_rt =  1.0f / r_tip;
+        const float inv_rr =  1.0f / r_root;
 
-        // Build front/back face dither tiles ONCE per gear (shared across all 40 front quads!).
-        int front_tile = -1, back_tile = -1;
+        auto shade_dir = [&](float nx, float ny, float nz) -> uint8_t {
+            const float rnx = m00 * nx + m01 * ny + m02 * nz;
+            const float rny = m10 * nx + m11 * ny + m12 * nz;
+            const float rnz = m20 * nx + m21 * ny + m22 * nz;
+            const float ldot = rnx * kGearLightX + rny * kGearLightY + rnz * kGearLightZ;
+            const float norm = std::clamp((ldot + 0.25f) * 0.8f, 0.0f, 1.0f);
+            return static_cast<uint8_t>(norm * 255.0f + 0.5f);
+        };
 
         for (int qi = 0; qi < gm.quad_count; ++qi) {
             if (vis_tri_count_ + 2 > kMaxVisTris) break;
@@ -843,37 +825,21 @@ void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz
             if (rnz >= 0.0f) continue;
 
             uint8_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-            uint8_t lut_id = 0;
-            uint16_t tile_idx = 0;
-            if (q.smooth) {
-                // Smooth 256-level GL_SMOOTH + 4x4 Bayer dithering for inner bore, tips & valleys.
-                auto shade_vn = [&](const Vec3& vn) -> uint8_t {
-                    const float rnx = m00 * vn.x + m01 * vn.y;
-                    const float rny = m10 * vn.x + m11 * vn.y;
-                    const float rnz_v = m20 * vn.x + m21 * vn.y;
-                    const float ldot = rnx * kGearLightX + rny * kGearLightY + rnz_v * kGearLightZ;
-                    const float norm = std::clamp((ldot + 0.25f) * 0.8f, 0.0f, 1.0f);
-                    return static_cast<uint8_t>(norm * 255.0f + 0.5f);
-                };
-                s0 = shade_vn(q.vn[0]);
-                s1 = shade_vn(q.vn[1]);
-                s2 = shade_vn(q.vn[2]);
-                s3 = shade_vn(q.vn[3]);
-                lut_id = static_cast<uint8_t>(gi + 1);
-            } else if (q.n.z < -0.5f && front_tile >= 0) {
-                tile_idx = static_cast<uint16_t>(front_tile);
-            } else if (q.n.z > 0.5f && back_tile >= 0) {
-                tile_idx = static_cast<uint16_t>(back_tile);
+            uint8_t lut_id = static_cast<uint8_t>(gi + 1); // bits 0..1 = gear+1, bit 7 = smooth Gouraud
+            if (q.smooth == 1) {
+                s0 = s1 = shade_dir(q.p[0].x * inv_r0, q.p[0].y * inv_r0, 0.0f);
+                s2 = s3 = shade_dir(q.p[2].x * inv_r0, q.p[2].y * inv_r0, 0.0f);
+                lut_id |= 0x80u;
+            } else if (q.smooth == 2) {
+                s0 = s3 = shade_dir(q.p[0].x * inv_rt, q.p[0].y * inv_rt, 0.0f);
+                s1 = s2 = shade_dir(q.p[1].x * inv_rt, q.p[1].y * inv_rt, 0.0f);
+                lut_id |= 0x80u;
+            } else if (q.smooth == 3) {
+                s0 = s3 = shade_dir(q.p[0].x * inv_rr, q.p[0].y * inv_rr, 0.0f);
+                s1 = s2 = shade_dir(q.p[1].x * inv_rr, q.p[1].y * inv_rr, 0.0f);
+                lut_id |= 0x80u;
             } else {
-                const float rnx = m00 * q.n.x + m01 * q.n.y + m02 * q.n.z;
-                const float rny = m10 * q.n.x + m11 * q.n.y + m12 * q.n.z;
-                const float ldot = rnx * kGearLightX + rny * kGearLightY + rnz * kGearLightZ;
-                if (tile_count < kMaxGearTiles) {
-                    tile_idx = static_cast<uint16_t>(tile_count++);
-                    build_dither_tile(gear_tiles_ + tile_idx * 16, gm.cr, gm.cg, gm.cb, ldot);
-                    if (q.n.z < -0.5f) front_tile = tile_idx;
-                    else if (q.n.z > 0.5f) back_tile = tile_idx;
-                }
+                s0 = shade_dir(q.n.x, q.n.y, q.n.z);
             }
 
             int16_t sx_v[4], sy_v[4];
@@ -895,7 +861,6 @@ void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz
             t1.lut_id = lut_id;
             t1.min_y = std::min({sy_v[0], sy_v[1], sy_v[2]});
             t1.max_y = std::max({sy_v[0], sy_v[1], sy_v[2]});
-            t1.color_be = tile_idx;
 
             ScreenTri& t2 = vis_tris_[vis_tri_count_++];
             t2.x0 = sx_v[0]; t2.y0 = sy_v[0]; t2.z0 = sz_v[0]; t2.s0 = s0;
@@ -904,7 +869,6 @@ void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz
             t2.lut_id = lut_id;
             t2.min_y = std::min({sy_v[0], sy_v[2], sy_v[3]});
             t2.max_y = std::max({sy_v[0], sy_v[2], sy_v[3]});
-            t2.color_be = tile_idx;
         }
     }
 }
@@ -1106,17 +1070,19 @@ void OpenGlSuite::renderGearsSlice(int core_idx, const raw_hw::StripGeom& g, int
     for (int i = 0; i < vis_tri_count_; ++i) {
         const ScreenTri& t = vis_tris_[i];
         if (t.max_y < sy || t.min_y >= strip_end) continue;
-        if (t.lut_id != 0) {
-            const GearMesh& gm = gears_[t.lut_id - 1];
-            fill_tri_gouraud_z_dither(base, zb, g.x0, sy, g.w, sh,
-                                      t.x0, t.y0, t.z0, t.s0,
-                                      t.x1, t.y1, t.z1, t.s1,
-                                      t.x2, t.y2, t.z2, t.s2,
-                                      gm.cr, gm.cg, gm.cb);
+        const int gi = (t.lut_id & 0x03u) - 1;
+        const uint16_t* lut = gear_lut_ + gi * 1024;
+        if (t.lut_id & 0x80u) {
+            fill_tri_gouraud_z_dither2(base, zb, g.x0, sy, g.w, sh,
+                                       t.x0, t.y0, t.z0, t.s0,
+                                       t.x1, t.y1, t.z1, t.s1,
+                                       t.x2, t.y2, t.z2, t.s2,
+                                       lut);
         } else {
-            fill_tri_z_dither(base, zb, g.x0, sy, g.w, sh,
-                              t.x0, t.y0, t.z0, t.x1, t.y1, t.z1, t.x2, t.y2, t.z2,
-                              gear_tiles_ + t.color_be * 16);
+            const uint8_t s = t.s0;
+            fill_tri_z_dither2(base, zb, g.x0, sy, g.w, sh,
+                               t.x0, t.y0, t.z0, t.x1, t.y1, t.z1, t.x2, t.y2, t.z2,
+                               lut[s], lut[256 + s], lut[512 + s], lut[768 + s]);
         }
     }
 }

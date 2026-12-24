@@ -60,11 +60,10 @@ private:
     static constexpr int kMaxTeeth = 20;
     static constexpr int kGearCount = 3;
     static constexpr int kMaxQuadsGear = kMaxTeeth * 9;
-    static constexpr int kMaxGearTiles = 320;
-    struct LocalQuad { Vec3 p[4]; Vec3 n; Vec3 vn[4]; uint8_t smooth; };
+    struct LocalQuad { Vec3 p[4]; Vec3 n; uint8_t smooth; }; // 0=flat, 1=inner bore, 2=outer radial tip/valley
     struct GearMesh {
         float pos_x, pos_y, pos_z;
-        float cr, cg, cb;
+        float inner_r;
         float speed, phase_rad;
         int quad_count;
         LocalQuad quads[kMaxQuadsGear];
@@ -118,7 +117,8 @@ private:
 
     // glxgears data
     GearMesh gears_[kGearCount]{};
-    uint16_t* gear_tiles_ = nullptr; // kMaxGearTiles x 16 RGB565be 4x4 Bayer tiles (10 KB)
+    // Precomputed 2x2 ordered Bayer LUT: 3 gears x 4 phases x 256 shades x 2 B = 6 KB internal SRAM (zero float per px!).
+    uint16_t* gear_lut_ = nullptr;
     float gear_angle_ = 0.0f;
 
     // Utah Teapot data
