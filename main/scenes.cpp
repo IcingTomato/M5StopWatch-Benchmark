@@ -681,9 +681,38 @@ void OpenGlSuite::buildTeapot()
         }
     };
 
-    // 2. Classic S-curved Spout.
+    // 2. Classic S-curved Spout + solid beveled rim lip + recessed dark mouth cap (prevents hollow culled tip!).
     static constexpr float spout[4][2] = {{1.15f, -0.34f}, {1.92f, -0.26f}, {1.96f, 0.56f}, {2.36f, 0.78f}};
     add_tube(spout, 9, 10, 0.36f, 0.16f);
+    uint16_t spout_mouth_ctr = 0;
+    {
+        float cx, cy, tx, ty;
+        eval_bezier(1.0f, spout, cx, cy, tx, ty);
+        const float nx = -ty, ny = tx;
+        const float r_out = 0.16f, r_in = 0.115f;
+        const uint16_t rim_out = tp_vert_count_;
+        // Separate rim ring vertices so lip edge catches crisp brass highlight instead of blurring into body/hole.
+        for (int si = 0; si < 10; ++si) {
+            const float a = si * (2.0f * kPi / 10);
+            const float ca = std::cos(a), sa = std::sin(a);
+            add_v(cx + nx * r_out * ca, cy + ny * r_out * ca, r_out * sa);
+        }
+        const uint16_t rim_in = tp_vert_count_;
+        for (int si = 0; si < 10; ++si) {
+            const float a = si * (2.0f * kPi / 10);
+            const float ca = std::cos(a), sa = std::sin(a);
+            add_v(cx + nx * r_in * ca, cy + ny * r_in * ca, r_in * sa);
+        }
+        spout_mouth_ctr = add_v(cx - tx * 0.18f, cy - ty * 0.18f, 0.0f);
+        for (int si = 0; si < 10; ++si) {
+            const int s1 = (si + 1) % 10;
+            const uint16_t la = rim_out + si, lb = rim_out + s1;
+            const uint16_t ia = rim_in + si, ib = rim_in + s1;
+            add_t(la, ia, ib);
+            add_t(la, ib, lb);
+            add_t(ia, spout_mouth_ctr, ib);
+        }
+    }
 
     // 3. Classic C-curved Handle.
     static constexpr float handle[4][2] = {{-0.96f, 0.54f}, {-2.26f, 0.68f}, {-2.32f, -0.60f}, {-1.26f, -0.52f}};
@@ -709,6 +738,8 @@ void OpenGlSuite::buildTeapot()
         const float len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
         if (len > 1e-5f) { n.x /= len; n.y /= len; n.z /= len; }
     }
+    // Keep deep dark interior shadow inside the recessed spout mouth.
+    tp_nrm_[spout_mouth_ctr] = {0.0f, 0.0f, 0.0f};
 }
 
 void OpenGlSuite::buildCubeTexture()
