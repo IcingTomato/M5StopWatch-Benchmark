@@ -50,23 +50,23 @@ private:
     struct ScreenTri {
         int16_t x0, y0, x1, y1, x2, y2;
         uint16_t z0, z1, z2;
-        uint8_t s0, s1, s2; // 0..63 Gouraud shade (Teapot / smooth gear inner bore)
-        uint8_t lut_id;     // 0 = flat color_be, 1..3 = gears_[lut_id-1].shade_lut
+        uint8_t s0, s1, s2; // 0..255 Gouraud shade (smooth gear) or 0..63 (Teapot)
+        uint8_t lut_id;     // 0 = flat/dithered tile, 1..3 = smooth dithered gear[lut_id-1]
         int16_t min_y, max_y;
-        uint16_t color_be;
+        uint16_t color_be;  // tile index for gears (flat), or RGB565be color
     };
 
     // 1. glxgears
     static constexpr int kMaxTeeth = 20;
     static constexpr int kGearCount = 3;
     static constexpr int kMaxQuadsGear = kMaxTeeth * 9;
-    struct LocalQuad { Vec3 p[4]; Vec3 n; uint8_t smooth; };
+    static constexpr int kMaxGearTiles = 320;
+    struct LocalQuad { Vec3 p[4]; Vec3 n; Vec3 vn[4]; uint8_t smooth; };
     struct GearMesh {
         float pos_x, pos_y, pos_z;
-        float inner_r;
+        float cr, cg, cb;
         float speed, phase_rad;
         int quad_count;
-        uint16_t shade_lut[64];
         LocalQuad quads[kMaxQuadsGear];
     };
 
@@ -118,6 +118,7 @@ private:
 
     // glxgears data
     GearMesh gears_[kGearCount]{};
+    uint16_t* gear_tiles_ = nullptr; // kMaxGearTiles x 16 RGB565be 4x4 Bayer tiles (10 KB)
     float gear_angle_ = 0.0f;
 
     // Utah Teapot data
