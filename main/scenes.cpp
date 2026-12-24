@@ -20,10 +20,16 @@ constexpr float kDeg2Rad = kPi / 180.0f;
 constexpr int kCx        = kScreenW / 2; // 234 (even)
 constexpr int kCy        = kScreenH / 2; // 233
 
-// Authentic OpenGL light from Mesa glxgears.c: pos = { 5.0, 5.0, 10.0, 0.0 } (+Y down in screen space).
+// Authentic OpenGL light for Teapot & Cube: pos = { 5.0, 5.0, 10.0, 0.0 } (+Y down in screen space).
 constexpr float kLightX =  0.408248f;
 constexpr float kLightY = -0.408248f;
 constexpr float kLightZ = -0.816497f;
+
+// Key light for GLXGEARS tuned for front-left orbit (roty=+30°): keeps front faces evenly lit
+// across the full orbit sway with smooth shading transitions on rotating teeth.
+constexpr float kGearLightX = -0.28f;
+constexpr float kGearLightY = -0.34f;
+constexpr float kGearLightZ = -0.90f;
 
 inline uint32_t pack2(uint16_t c)
 {
@@ -378,10 +384,10 @@ bool OpenGlSuite::init()
     g_inv_span_q16[0] = 0;
     for (int i = 1; i < 512; ++i) g_inv_span_q16[i] = 65536u / static_cast<uint32_t>(i);
 
-    // 1. glxgears
-    bakeGear(0, 1.0f, 4.0f, 1.0f, 20, 0.7f, -3.0f,  2.0f, 0.0f,  1.0f,   0.0f, 0.85f, 0.10f, 0.02f);
-    bakeGear(1, 0.5f, 2.0f, 2.0f, 10, 0.7f,  3.1f,  2.0f, 0.0f, -2.0f,  -9.0f, 0.02f, 0.85f, 0.20f);
-    bakeGear(2, 1.3f, 2.0f, 0.5f, 10, 0.7f, -3.1f, -4.2f, 0.0f, -2.0f, -14.0f, 0.20f, 0.28f, 1.00f);
+    // 1. glxgears (analytical tooth-center-to-valley-center meshing phases: 0 overlap across full 360°)
+    bakeGear(0, 1.0f, 4.0f, 1.0f, 20, 0.7f, -3.0f,  2.0f, 0.0f,  1.0f,   0.00f, 0.88f, 0.14f, 0.04f);
+    bakeGear(1, 0.5f, 2.0f, 2.0f, 10, 0.7f,  3.1f,  2.0f, 0.0f, -2.0f, -27.00f, 0.06f, 0.86f, 0.22f);
+    bakeGear(2, 1.3f, 2.0f, 0.5f, 10, 0.7f, -3.1f, -4.2f, 0.0f, -2.0f,  -6.23f, 0.20f, 0.34f, 1.00f);
 
     // 2. Utah Teapot
     buildTeapot();
@@ -398,12 +404,14 @@ void OpenGlSuite::bakeGear(int idx, float inner_r, float outer_r, float width, i
 {
     GearMesh& gm = gears_[idx];
     gm.pos_x = px; gm.pos_y = py; gm.pos_z = pz;
+    gm.inner_r = inner_r;
     gm.speed = speed; gm.phase_rad = phase_deg * kDeg2Rad; gm.quad_count = 0;
 
+    // Smooth Mesa-style ambient+diffuse curve (no abrupt ndotl>0.80 specular kink, zero color popping!).
     for (int i = 0; i < 64; ++i) {
         const float ndotl = i / 63.0f;
-        const float diff = 0.20f + 0.88f * ndotl;
-        const float spec = ndotl > 0.80f ? ((ndotl - 0.80f) / 0.20f) * 0.22f : 0.0f;
+        const float diff = 0.26f + 0.74f * ndotl;
+        const float spec = ndotl * ndotl * 0.10f;
         gm.shade_lut[i] = rgb565be(
             static_cast<uint8_t>(std::min(255.0f, (cr * diff + spec) * 255.0f)),
             static_cast<uint8_t>(std::min(255.0f, (cg * diff + spec) * 255.0f)),
@@ -414,10 +422,10 @@ void OpenGlSuite::bakeGear(int idx, float inner_r, float outer_r, float width, i
     const float zf = -width * 0.5f, zb = width * 0.5f;
     const float da = (2.0f * kPi / teeth) * 0.25f;
 
-    auto add_quad = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2, const Vec3& p3, const Vec3& n) {
+    auto add_quad = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2, const Vec3& p3, const Vec3& n, uint8_t smooth = 0) {
         if (gm.quad_count >= kMaxQuadsGear) return;
         LocalQuad& q = gm.quads[gm.quad_count++];
-        q.p[0] = p0; q.p[1] = p1; q.p[2] = p2; q.p[3] = p3; q.n = n;
+        q.p[0] = p0; q.p[1] = p1; q.p[2] = p2; q.p[3] = p3; q.n = n; q.smooth = smooth;
     };
 
     for (int i = 0; i < teeth; ++i) {
@@ -446,7 +454,7 @@ void OpenGlSuite::bakeGear(int idx, float inner_r, float outer_r, float width, i
 
         const float am = 0.5f * (a0 + a4);
         add_quad({r0*c0,r0*s0,zf},{r0*c0,r0*s0,zb},{r0*c4,r0*s4,zb},{r0*c4,r0*s4,zf},
-                 {-std::cos(am),-std::sin(am),0});
+                 {-std::cos(am),-std::sin(am),0}, 1);
     }
 }
 
@@ -655,7 +663,8 @@ void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz
     constexpr float cam_dist = 20.5f, focal = 515.0f, off_x = 0.55f, off_y = -0.35f;
     vis_tri_count_ = 0;
 
-    for (const auto& gm : gears_) {
+    for (int gi = 0; gi < kGearCount; ++gi) {
+        const auto& gm = gears_[gi];
         const float ga = -(gear_angle_ * gm.speed + gm.phase_rad);
         const float cg = std::cos(ga), sg = std::sin(ga);
         const float m00 = c00 * cg + c01 * sg, m01 = -c00 * sg + c01 * cg, m02 = c02;
@@ -665,17 +674,38 @@ void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz
         const float tx = c00 * px + c01 * py + c02 * pz;
         const float ty = c10 * px + c11 * py + c12 * pz;
         const float tz = c20 * px + c21 * py + c22 * pz + cam_dist;
+        const float inv_r0 = 1.0f / gm.inner_r;
 
         for (int qi = 0; qi < gm.quad_count; ++qi) {
             if (vis_tri_count_ + 2 > kMaxVisTris) break;
             const LocalQuad& q = gm.quads[qi];
             const float rnz = m20 * q.n.x + m21 * q.n.y + m22 * q.n.z;
             if (rnz >= 0.0f) continue;
-            const float rnx = m00 * q.n.x + m01 * q.n.y + m02 * q.n.z;
-            const float rny = m10 * q.n.x + m11 * q.n.y + m12 * q.n.z;
-            float ldot = rnx * kLightX + rny * kLightY + rnz * kLightZ;
-            if (ldot < 0.0f) ldot = 0.0f; else if (ldot > 1.0f) ldot = 1.0f;
-            const uint16_t col = gm.shade_lut[static_cast<int>(ldot * 63.0f)];
+
+            uint8_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            uint8_t lut_id = 0;
+            uint16_t col = 0;
+            if (q.smooth) {
+                // Smooth GL_SMOOTH Gouraud shading for inner cylindrical bore (matches Mesa glxgears.c).
+                auto shade_radial = [&](const Vec3& p) -> uint8_t {
+                    const float nx = -p.x * inv_r0, ny = -p.y * inv_r0;
+                    const float rnx = m00 * nx + m01 * ny;
+                    const float rny = m10 * nx + m11 * ny;
+                    const float rnz_v = m20 * nx + m21 * ny;
+                    float ldot = rnx * kGearLightX + rny * kGearLightY + rnz_v * kGearLightZ;
+                    if (ldot < 0.0f) ldot = 0.0f; else if (ldot > 1.0f) ldot = 1.0f;
+                    return static_cast<uint8_t>(ldot * 63.0f);
+                };
+                s0 = s1 = shade_radial(q.p[0]);
+                s2 = s3 = shade_radial(q.p[2]);
+                lut_id = static_cast<uint8_t>(gi + 1);
+            } else {
+                const float rnx = m00 * q.n.x + m01 * q.n.y + m02 * q.n.z;
+                const float rny = m10 * q.n.x + m11 * q.n.y + m12 * q.n.z;
+                float ldot = rnx * kGearLightX + rny * kGearLightY + rnz * kGearLightZ;
+                if (ldot < 0.0f) ldot = 0.0f; else if (ldot > 1.0f) ldot = 1.0f;
+                col = gm.shade_lut[static_cast<int>(ldot * 63.0f)];
+            }
 
             int16_t sx_v[4], sy_v[4];
             uint16_t sz_v[4];
@@ -690,17 +720,19 @@ void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz
                 sz_v[v] = static_cast<uint16_t>(std::clamp(static_cast<int>(rz * 1024.0f), 1, 65000));
             }
             ScreenTri& t1 = vis_tris_[vis_tri_count_++];
-            t1.x0 = sx_v[0]; t1.y0 = sy_v[0]; t1.z0 = sz_v[0];
-            t1.x1 = sx_v[1]; t1.y1 = sy_v[1]; t1.z1 = sz_v[1];
-            t1.x2 = sx_v[2]; t1.y2 = sy_v[2]; t1.z2 = sz_v[2];
+            t1.x0 = sx_v[0]; t1.y0 = sy_v[0]; t1.z0 = sz_v[0]; t1.s0 = s0;
+            t1.x1 = sx_v[1]; t1.y1 = sy_v[1]; t1.z1 = sz_v[1]; t1.s1 = s1;
+            t1.x2 = sx_v[2]; t1.y2 = sy_v[2]; t1.z2 = sz_v[2]; t1.s2 = s2;
+            t1.lut_id = lut_id;
             t1.min_y = std::min({sy_v[0], sy_v[1], sy_v[2]});
             t1.max_y = std::max({sy_v[0], sy_v[1], sy_v[2]});
             t1.color_be = col;
 
             ScreenTri& t2 = vis_tris_[vis_tri_count_++];
-            t2.x0 = sx_v[0]; t2.y0 = sy_v[0]; t2.z0 = sz_v[0];
-            t2.x1 = sx_v[2]; t2.y1 = sy_v[2]; t2.z1 = sz_v[2];
-            t2.x2 = sx_v[3]; t2.y2 = sy_v[3]; t2.z2 = sz_v[3];
+            t2.x0 = sx_v[0]; t2.y0 = sy_v[0]; t2.z0 = sz_v[0]; t2.s0 = s0;
+            t2.x1 = sx_v[2]; t2.y1 = sy_v[2]; t2.z1 = sz_v[2]; t2.s1 = s2;
+            t2.x2 = sx_v[3]; t2.y2 = sy_v[3]; t2.z2 = sz_v[3]; t2.s2 = s3;
+            t2.lut_id = lut_id;
             t2.min_y = std::min({sy_v[0], sy_v[2], sy_v[3]});
             t2.max_y = std::max({sy_v[0], sy_v[2], sy_v[3]});
             t2.color_be = col;
@@ -905,8 +937,16 @@ void OpenGlSuite::renderGearsSlice(int core_idx, const raw_hw::StripGeom& g, int
     for (int i = 0; i < vis_tri_count_; ++i) {
         const ScreenTri& t = vis_tris_[i];
         if (t.max_y < sy || t.min_y >= strip_end) continue;
-        fill_tri_z(base, zb, g.x0, sy, g.w, sh,
-                   t.x0, t.y0, t.z0, t.x1, t.y1, t.z1, t.x2, t.y2, t.z2, t.color_be);
+        if (t.lut_id != 0) {
+            fill_tri_gouraud_z(base, zb, g.x0, sy, g.w, sh,
+                               t.x0, t.y0, t.z0, t.s0,
+                               t.x1, t.y1, t.z1, t.s1,
+                               t.x2, t.y2, t.z2, t.s2,
+                               gears_[t.lut_id - 1].shade_lut);
+        } else {
+            fill_tri_z(base, zb, g.x0, sy, g.w, sh,
+                       t.x0, t.y0, t.z0, t.x1, t.y1, t.z1, t.x2, t.y2, t.z2, t.color_be);
+        }
     }
 }
 
