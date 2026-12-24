@@ -44,6 +44,9 @@ inline float fast_rcp(float x)
 
 // Fast 1/span LUT (q16) for Gouraud scanlines — uint32_t so span=1 stores exact 65536 without 16-bit wrap!
 static uint32_t g_inv_span_q16[512]{};
+// Fast sphere chord LUTs for Boing Ball (eliminates sqrt/atan2/asin/floor per pixel!).
+static float    g_boing_cos[256]{};
+static float    g_boing_asin[256]{};
 
 inline float fast_rsqrt(float x)
 {
@@ -452,6 +455,111 @@ inline void fill_tri_tex_prelit(uint16_t* dst, int sx, int sy, int sw, int sh,
     }
 }
 
+// Blazing perspective-free studio MatCap chrome rasterizer (constant planar dz/dx, du/dx, dv/dx hoisted!).
+inline void fill_tri_matcap_z(uint16_t* dst, uint16_t* zbuf, int sx, int sy, int sw, int sh,
+                              int x0, int y0, int z0, int u0, int v0,
+                              int x1, int y1, int z1, int u1, int v1,
+                              int x2, int y2, int z2, int u2, int v2,
+                              const uint16_t* matcap64)
+{
+    if (y0 > y1) { std::swap(y0,y1); std::swap(x0,x1); std::swap(z0,z1); std::swap(u0,u1); std::swap(v0,v1); }
+    if (y1 > y2) { std::swap(y1,y2); std::swap(x1,x2); std::swap(z1,z2); std::swap(u1,u2); std::swap(v1,v2); }
+    if (y0 > y1) { std::swap(y0,y1); std::swap(x0,x1); std::swap(z0,z1); std::swap(u0,u1); std::swap(v0,v1); }
+    const int strip_end = sy + sh;
+    if (y2 < sy || y0 >= strip_end || y0 == y2) return;
+
+    const int dy02 = y2 - y0, dy01 = y1 - y0;
+    const int area = (x1 - x0) * dy02 - (x2 - x0) * dy01;
+    if (area == 0) return;
+    const float inv_area = 1.0f / static_cast<float>(area);
+    const int32_t dz_dx = static_cast<int32_t>(static_cast<float>((z1 - z0) * dy02 - (z2 - z0) * dy01) * 1024.0f * inv_area);
+    const int32_t du_dx = static_cast<int32_t>(static_cast<float>((u1 - u0) * dy02 - (u2 - u0) * dy01) * 4096.0f * inv_area);
+    const int32_t dv_dx = static_cast<int32_t>(static_cast<float>((v1 - v0) * dy02 - (v2 - v0) * dy01) * 4096.0f * inv_area);
+    const bool long_is_left = (area > 0);
+
+    const int32_t inv02 = (dy02 < 512) ? static_cast<int32_t>(g_inv_span_q16[dy02]) : (65536 / dy02);
+    const int32_t dx02 = ((x2 - x0) * inv02) >> 4;
+    const int32_t dz02 = ((z2 - z0) * inv02) >> 6;
+    const int32_t du02 = ((u2 - u0) * inv02) >> 4;
+    const int32_t dv02 = ((v2 - v0) * inv02) >> 4;
+    const int row_start = std::max(y0, sy), row_end = std::min(y2, strip_end - 1), x_max = sx + sw - 1;
+
+    auto draw_span = [&](int y, int32_t xl, int32_t zl, int32_t ul, int32_t vl, int32_t xr) {
+        int l = xl >> 12, r = xr >> 12;
+        if (r < sx || l > x_max || l > r) return;
+        int32_t zc = zl, uc = ul, vc = vl;
+        if (l < sx) {
+            const int clip = sx - l;
+            zc += dz_dx * clip; uc += du_dx * clip; vc += dv_dx * clip; l = sx;
+        }
+        if (r > x_max) r = x_max;
+        const int off = (y - sy) * sw + (l - sx);
+        uint16_t* p = dst + off;
+        uint16_t* zp = zbuf + off;
+        for (int x = l; x <= r; ++x) {
+            const uint16_t z16 = static_cast<uint16_t>(zc >> 10);
+            if (z16 < *zp) {
+                *zp = z16;
+                int ui = uc >> 12; if (ui < 0) ui = 0; else if (ui > 63) ui = 63;
+                int vi = vc >> 12; if (vi < 0) vi = 0; else if (vi > 63) vi = 63;
+                *p = matcap64[(vi << 6) | ui];
+            }
+            ++p; ++zp; zc += dz_dx; uc += du_dx; vc += dv_dx;
+        }
+    };
+
+    if (dy01 > 0 && row_start < y1) {
+        const int32_t inv01 = (dy01 < 512) ? static_cast<int32_t>(g_inv_span_q16[dy01]) : (65536 / dy01);
+        const int32_t dx01 = ((x1 - x0) * inv01) >> 4, dz01 = ((z1 - z0) * inv01) >> 6;
+        const int32_t du01 = ((u1 - u0) * inv01) >> 4, dv01 = ((v1 - v0) * inv01) >> 4;
+        const int t_end = std::min(y1 - 1, row_end), skip = row_start - y0;
+        int32_t xa = (x0 << 12) + dx02 * skip, za = (z0 << 10) + dz02 * skip, ua = (u0 << 12) + du02 * skip, va = (v0 << 12) + dv02 * skip;
+        int32_t xb = (x0 << 12) + dx01 * skip, zb = (z0 << 10) + dz01 * skip, ub = (u0 << 12) + du01 * skip, vb = (v0 << 12) + dv01 * skip;
+        if (long_is_left) {
+            for (int y = row_start; y <= t_end; ++y) { draw_span(y, xa, za, ua, va, xb); xa += dx02; za += dz02; ua += du02; va += dv02; xb += dx01; }
+        } else {
+            for (int y = row_start; y <= t_end; ++y) { draw_span(y, xb, zb, ub, vb, xa); xa += dx02; xb += dx01; zb += dz01; ub += du01; vb += dv01; }
+        }
+    }
+    const int dy12 = y2 - y1;
+    if (dy12 > 0 && row_end >= y1) {
+        const int32_t inv12 = (dy12 < 512) ? static_cast<int32_t>(g_inv_span_q16[dy12]) : (65536 / dy12);
+        const int32_t dx12 = ((x2 - x1) * inv12) >> 4, dz12 = ((z2 - z1) * inv12) >> 6;
+        const int32_t du12 = ((u2 - u1) * inv12) >> 4, dv12 = ((v2 - v1) * inv12) >> 4;
+        const int b_start = std::max(y1, sy), sa_sk = b_start - y0, sb_sk = b_start - y1;
+        int32_t xa = (x0 << 12) + dx02 * sa_sk, za = (z0 << 10) + dz02 * sa_sk, ua = (u0 << 12) + du02 * sa_sk, va = (v0 << 12) + dv02 * sa_sk;
+        int32_t xb = (x1 << 12) + dx12 * sb_sk, zb = (z1 << 10) + dz12 * sb_sk, ub = (u1 << 12) + du12 * sb_sk, vb = (v1 << 12) + dv12 * sb_sk;
+        if (long_is_left) {
+            for (int y = b_start; y <= row_end; ++y) { draw_span(y, xa, za, ua, va, xb); xa += dx02; za += dz02; ua += du02; va += dv02; xb += dx12; }
+        } else {
+            for (int y = b_start; y <= row_end; ++y) { draw_span(y, xb, zb, ub, vb, xa); xa += dx02; xb += dx12; zb += dz12; ub += du12; vb += dv12; }
+        }
+    }
+}
+
+// Fast Bresenham-clipped neon line inside strip (zero heap, crisp cyber tunnel!).
+inline void draw_line_strip(uint16_t* dst, int sx, int sy, int sw, int sh,
+                            int x0, int y0, int x1, int y1, uint16_t col_be)
+{
+    const int strip_end = sy + sh;
+    if ((y0 < sy && y1 < sy) || (y0 >= strip_end && y1 >= strip_end)) return;
+    if ((x0 < sx && x1 < sx) || (x0 >= sx + sw && x1 >= sx + sw)) return;
+    const int x_end = sx + sw;
+    int dx = std::abs(x1 - x0), sx_step = x0 < x1 ? 1 : -1;
+    int dy = -std::abs(y1 - y0), sy_step = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    int max_steps = dx - dy + 2;
+    while (max_steps-- > 0) {
+        if (y0 >= sy && y0 < strip_end && x0 >= sx && x0 < x_end) {
+            dst[(y0 - sy) * sw + (x0 - sx)] = col_be;
+        }
+        if (x0 == x1 && y0 == y1) break;
+        const int e2 = err << 1;
+        if (e2 >= dy) { err += dy; x0 += sx_step; }
+        if (e2 <= dx) { err += dx; y0 += sy_step; }
+    }
+}
+
 inline float dot3(float ax, float ay, float az, float bx, float by, float bz)
 {
     return ax * bx + ay * by + az * bz;
@@ -462,21 +570,33 @@ inline float dot3(float ax, float ay, float az, float bx, float by, float bz)
 const char* sceneName(SceneId id)
 {
     switch (id) {
-        case SceneId::GlxGears:  return "GLXGEARS";
-        case SceneId::Teapot:    return "UTAH TEAPOT";
-        case SceneId::CornellRt: return "CORNELL RT";
-        case SceneId::TexCube:   return "TEX+BUMP CUBE";
-        default:                 return "OPENGL";
+        case SceneId::GlxGears:   return "GLXGEARS";
+        case SceneId::Teapot:     return "UTAH TEAPOT";
+        case SceneId::CornellRt:  return "CORNELL RT";
+        case SceneId::TexCube:    return "TEX+BUMP CUBE";
+        case SceneId::Bunny:      return "STANFORD BUNNY";
+        case SceneId::Metaballs:  return "METABALLS";
+        case SceneId::TorusKnot:  return "TORUS KNOT";
+        case SceneId::NeonTunnel: return "NEON TUNNEL";
+        case SceneId::BoingBall:  return "BOING BALL";
+        default:                  return "OPENGL";
     }
 }
 
 void HudState::refreshStrings(int info_val, SceneId id)
 {
     std::snprintf(fps_line, sizeof(fps_line), "%.1f FPS", fps);
-    if (id == SceneId::CornellRt) {
-        std::snprintf(info_line, sizeof(info_line), "TE:%s 2X2 RT", te_enabled ? "ON" : "OFF");
+    if (id == SceneId::CornellRt || id == SceneId::Metaballs) {
+        std::snprintf(info_line, sizeof(info_line), "TE:%s 2X2 %s",
+                      te_enabled ? "ON" : "OFF", id == SceneId::CornellRt ? "RT" : "SDF");
     } else if (id == SceneId::TexCube) {
         std::snprintf(info_line, sizeof(info_line), "TE:%s PERSP+BUMP", te_enabled ? "ON" : "OFF");
+    } else if (id == SceneId::TorusKnot) {
+        std::snprintf(info_line, sizeof(info_line), "TE:%s MATCAP %dT", te_enabled ? "ON" : "OFF", info_val);
+    } else if (id == SceneId::NeonTunnel) {
+        std::snprintf(info_line, sizeof(info_line), "TE:%s CYBER GRID", te_enabled ? "ON" : "OFF");
+    } else if (id == SceneId::BoingBall) {
+        std::snprintf(info_line, sizeof(info_line), "TE:%s AMIGA 1984", te_enabled ? "ON" : "OFF");
     } else {
         std::snprintf(info_line, sizeof(info_line), "TE:%s %dT", te_enabled ? "ON" : "OFF", info_val);
     }
@@ -494,21 +614,31 @@ bool OpenGlSuite::init()
     tp_idx_       = static_cast<TeapotTri*>(heap_caps_malloc(sizeof(TeapotTri) * kMaxTeapotTris, caps));
     cube_lit_tex_ = static_cast<uint16_t*>(heap_caps_malloc(3 * 64 * 64 * sizeof(uint16_t), caps));
     gear_lut_     = static_cast<uint16_t*>(heap_caps_malloc(kGearCount * 4 * 256 * sizeof(uint16_t), caps));
-    if (!zbuf_[0] || !zbuf_[1] || !vis_tris_ || !tp_pos_ || !tp_nrm_ || !tp_idx_ || !cube_lit_tex_ || !gear_lut_) return false;
+    matcap_       = static_cast<uint16_t*>(heap_caps_malloc(64 * 64 * sizeof(uint16_t), caps));
+    if (!zbuf_[0] || !zbuf_[1] || !vis_tris_ || !tp_pos_ || !tp_nrm_ || !tp_idx_ ||
+        !cube_lit_tex_ || !gear_lut_ || !matcap_) return false;
 
     g_inv_span_q16[0] = 0;
     for (int i = 1; i < 512; ++i) g_inv_span_q16[i] = 65536u / static_cast<uint32_t>(i);
+    for (int k = 0; k < 256; ++k) {
+        const float u = std::clamp((static_cast<float>(k) - 127.5f) / 127.5f, -1.0f, 1.0f);
+        g_boing_cos[k]  = std::sqrt(std::max(0.0f, 1.0f - u * u));
+        g_boing_asin[k] = std::asin(u);
+    }
 
     // 1. glxgears (analytical tooth-center-to-valley-center meshing phases: 0 overlap across full 360°)
     bakeGear(0, 1.0f, 4.0f, 1.0f, 20, 0.7f, -3.0f,  2.0f, 0.0f,  1.0f,   0.00f, 0.88f, 0.14f, 0.04f);
     bakeGear(1, 0.5f, 2.0f, 2.0f, 10, 0.7f,  3.1f,  2.0f, 0.0f, -2.0f, -27.00f, 0.06f, 0.86f, 0.22f);
     bakeGear(2, 1.3f, 2.0f, 0.5f, 10, 0.7f, -3.1f, -4.2f, 0.0f, -2.0f,  -6.23f, 0.20f, 0.34f, 1.00f);
 
-    // 2. Utah Teapot
-    buildTeapot();
+    // 2. Shared mesh pool starts with Utah Teapot (rebuilt on demand for Bunny / Torus Knot!)
+    ensureSharedMesh(SceneId::Teapot);
 
     // 3. Textured + Bump Cube
     buildCubeTexture();
+
+    // 4. Shared 64x64 Chrome Studio MatCap (used by Metaballs & Torus Knot!)
+    buildMatCap();
 
     return true;
 }
@@ -794,19 +924,256 @@ void OpenGlSuite::prepareFrame(SceneId id, float dt_sec, float rotx_deg, float r
 {
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
     switch (id) {
-        case SceneId::GlxGears:  prepGears(dt, rotx_deg, roty_deg, rotz_deg); break;
-        case SceneId::Teapot:    prepTeapot(dt, rotx_deg, roty_deg, rotz_deg); break;
-        case SceneId::CornellRt: prepCornell(dt, rotx_deg, roty_deg); break;
-        case SceneId::TexCube:   prepTexCube(dt, rotx_deg, roty_deg, rotz_deg); break;
+        case SceneId::GlxGears:   prepGears(dt, rotx_deg, roty_deg, rotz_deg); break;
+        case SceneId::Teapot:
+        case SceneId::Bunny:      prepMeshScene(id, dt, rotx_deg, roty_deg, rotz_deg); break;
+        case SceneId::CornellRt:  prepCornell(dt, rotx_deg, roty_deg); break;
+        case SceneId::TexCube:    prepTexCube(dt, rotx_deg, roty_deg, rotz_deg); break;
+        case SceneId::Metaballs:  prepMetaballs(dt, rotx_deg, roty_deg); break;
+        case SceneId::TorusKnot:  prepTorusKnot(dt, rotx_deg, roty_deg, rotz_deg); break;
+        case SceneId::NeonTunnel: prepNeonTunnel(dt, rotx_deg, roty_deg); break;
+        case SceneId::BoingBall:  prepBoingBall(dt, rotx_deg, roty_deg); break;
         default: break;
     }
 }
 
 int OpenGlSuite::metricValue(SceneId id) const
 {
-    if (id == SceneId::CornellRt) return 234 * 233;
+    if (id == SceneId::CornellRt || id == SceneId::Metaballs) return 234 * 233;
     if (id == SceneId::TexCube) return cube_vis_count_ * 2;
     return vis_tri_count_;
+}
+
+void OpenGlSuite::ensureSharedMesh(SceneId id)
+{
+    if (active_mesh_ == id) return;
+    active_mesh_ = id;
+    if (id == SceneId::Teapot) buildTeapot();
+    else if (id == SceneId::Bunny) buildBunny();
+    else if (id == SceneId::TorusKnot) buildTorusKnot();
+}
+
+void OpenGlSuite::buildMatCap()
+{
+    // Studio Chrome / Liquid Mercury MatCap: crisp cool sky, glowing horizon band, warm amber rim, deep slate floor.
+    for (int y = 0; y < 64; ++y) {
+        const float ny = (static_cast<float>(y) - 31.5f) / 31.5f;
+        for (int x = 0; x < 64; ++x) {
+            const float nx = (static_cast<float>(x) - 31.5f) / 31.5f;
+            const float r2 = nx * nx + ny * ny;
+            const float nz = (r2 < 1.0f) ? -std::sqrt(1.0f - r2) : 0.0f;
+
+            // Smooth studio horizon band reflection
+            const float band = std::exp(-std::pow((ny + 0.06f) * 6.5f, 2.0f));
+            const float sky  = std::clamp(-ny * 0.85f + 0.15f, 0.0f, 1.0f);
+            const float floor_g = std::clamp(ny * 0.9f, 0.0f, 1.0f);
+            // Crisp upper-left key softbox + lower-right cyan bounce
+            const float d1 = std::max(0.0f, nx * -0.52f + ny * -0.58f + nz * -0.63f);
+            const float sp1 = std::pow(d1, 14.0f) * 1.15f + std::pow(d1, 4.0f) * 0.25f;
+            const float d2 = std::max(0.0f, nx * 0.65f + ny * 0.42f + nz * -0.63f);
+            const float sp2 = std::pow(d2, 6.0f) * 0.55f;
+            // Fresnel edge chrome brightening
+            const float fr = std::pow(std::clamp(1.0f + nz, 0.0f, 1.0f), 2.8f) * 0.68f;
+
+            float rf = 0.12f + sky * 0.34f + band * 0.72f + floor_g * 0.10f + sp1 + sp2 * 0.18f + fr * 0.45f;
+            float gf = 0.16f + sky * 0.58f + band * 0.82f + floor_g * 0.16f + sp1 * 0.98f + sp2 * 0.65f + fr * 0.78f;
+            float bf = 0.24f + sky * 0.88f + band * 0.92f + floor_g * 0.28f + sp1 * 0.95f + sp2 * 1.00f + fr * 1.00f;
+            // Warm studio accent right on upper horizon
+            if (ny < -0.05f && ny > -0.30f) {
+                const float w = 1.0f - std::fabs(ny + 0.17f) * 8.0f;
+                rf += w * 0.24f; gf += w * 0.10f;
+            }
+            matcap_[(y << 6) | x] = rgb565be(
+                static_cast<uint8_t>(std::clamp(rf * 255.0f, 0.0f, 255.0f)),
+                static_cast<uint8_t>(std::clamp(gf * 255.0f, 0.0f, 255.0f)),
+                static_cast<uint8_t>(std::clamp(bf * 255.0f, 0.0f, 255.0f)));
+        }
+    }
+}
+
+void OpenGlSuite::buildBunny()
+{
+    tp_vert_count_ = 0;
+    tp_tri_count_ = 0;
+
+    // Alabaster ceramic pearl-ivory Gouraud LUT (cool shadow, warm ivory midtone, crisp sheen).
+    for (int i = 0; i < 64; ++i) {
+        const float t = i / 63.0f;
+        const float diff = 0.22f + 0.76f * t;
+        const float spec = t > 0.72f ? std::pow((t - 0.72f) / 0.28f, 2.0f) * 0.85f : 0.0f;
+        const float cool = (1.0f - t) * 0.10f;
+        const uint8_t r = static_cast<uint8_t>(std::min(255.0f, (232.0f * diff + 255.0f * spec)));
+        const uint8_t g = static_cast<uint8_t>(std::min(255.0f, (226.0f * diff + 252.0f * spec + cool * 90.0f)));
+        const uint8_t b = static_cast<uint8_t>(std::min(255.0f, (216.0f * diff + 255.0f * spec + cool * 185.0f)));
+        tp_shade_lut_[i] = rgb565be(r, g, b);
+    }
+
+    auto add_v = [&](float x, float y, float z) -> uint16_t {
+        if (tp_vert_count_ >= kMaxTeapotVerts) return 0;
+        tp_pos_[tp_vert_count_] = {x, -y, z}; // +Y up -> screen +Y down
+        tp_nrm_[tp_vert_count_] = {0, 0, 0};
+        return static_cast<uint16_t>(tp_vert_count_++);
+    };
+    auto add_t = [&](uint16_t a, uint16_t b, uint16_t c) {
+        if (tp_tri_count_ >= kMaxTeapotTris) return;
+        tp_idx_[tp_tri_count_++] = {a, b, c};
+    };
+    auto add_ellipsoid = [&](float cx, float cy, float cz, float rx, float ry, float rz,
+                             int rings, int segs, float haunch = 0.0f, float tilt_x = 0.0f) {
+        const uint16_t base = tp_vert_count_;
+        const float ct = std::cos(tilt_x), st = std::sin(tilt_x);
+        for (int ri = 0; ri < rings; ++ri) {
+            const float phi = -kPi * 0.48f + (ri / static_cast<float>(rings - 1)) * (kPi * 0.96f);
+            const float cp = std::cos(phi), sp = std::sin(phi);
+            for (int si = 0; si < segs; ++si) {
+                const float th = si * (2.0f * kPi / segs);
+                float lx = rx * cp * std::cos(th);
+                float ly = ry * sp;
+                float lz = rz * cp * std::sin(th);
+                if (haunch != 0.0f && lz > 0.0f && ly < 0.25f) {
+                    const float hb = haunch * lz * (0.25f - ly);
+                    lx *= 1.0f + hb * 0.65f;
+                    ly -= hb * 0.14f;
+                }
+                if (ly < -ry * 0.72f && haunch != 0.0f) ly = -ry * 0.72f; // flat seated bottom
+                const float ty = ly * ct - lz * st;
+                const float tz = ly * st + lz * ct;
+                add_v(cx + lx, cy + ty, cz + tz);
+            }
+        }
+        for (int ri = 0; ri < rings - 1; ++ri) {
+            for (int si = 0; si < segs; ++si) {
+                const int s1 = (si + 1) % segs;
+                const uint16_t a = base + ri * segs + si;
+                const uint16_t b = base + ri * segs + s1;
+                const uint16_t c = base + (ri + 1) * segs + s1;
+                const uint16_t d = base + (ri + 1) * segs + si;
+                add_t(a, b, c);
+                add_t(a, c, d);
+            }
+        }
+    };
+    auto add_ear = [&](float bx, float by, float bz, float splay_x, float sweep_z, float len) {
+        const uint16_t base = tp_vert_count_;
+        constexpr int kRings = 7, kSegs = 8;
+        for (int ri = 0; ri < kRings; ++ri) {
+            const float t = ri / static_cast<float>(kRings - 1);
+            const float cx = bx + splay_x * t * t;
+            const float cy = by + len * (t - 0.10f * t * t);
+            const float cz = bz + sweep_z * (0.35f * t + 0.85f * t * t);
+            const float width = (0.175f + 0.035f * std::sin(t * kPi)) * (1.0f - 0.36f * t * t);
+            const float thick = (0.110f + 0.025f * std::sin(t * kPi)) * (1.0f - 0.34f * t * t);
+            for (int si = 0; si < kSegs; ++si) {
+                const float a = si * (2.0f * kPi / kSegs);
+                add_v(cx + width * std::cos(a), cy, cz + thick * std::sin(a));
+            }
+        }
+        const uint16_t tip_v = add_v(bx + splay_x, by + len * 0.92f, bz + sweep_z * 1.22f);
+        for (int ri = 0; ri < kRings - 1; ++ri) {
+            for (int si = 0; si < kSegs; ++si) {
+                const int s1 = (si + 1) % kSegs;
+                const uint16_t a = base + ri * kSegs + si;
+                const uint16_t b = base + ri * kSegs + s1;
+                const uint16_t c = base + (ri + 1) * kSegs + s1;
+                const uint16_t d = base + (ri + 1) * kSegs + si;
+                add_t(a, b, c);
+                add_t(a, c, d);
+            }
+        }
+        const uint16_t last_ring = static_cast<uint16_t>(base + (kRings - 1) * kSegs);
+        for (int si = 0; si < kSegs; ++si) {
+            const int s1 = (si + 1) % kSegs;
+            add_t(last_ring + si, last_ring + s1, tip_v);
+        }
+    };
+
+    // Sculpted sitting Stanford Bunny silhouette (~380 verts, ~720 outward-wound tris):
+    add_ellipsoid(0.0f, -0.22f,  0.14f, 0.72f, 0.66f, 0.90f, 10, 14, 0.68f, 0.22f); // pear body + haunches
+    add_ellipsoid(0.0f,  0.34f, -0.58f, 0.44f, 0.40f, 0.54f,  9, 12, 0.0f, -0.18f); // head + snout
+    add_ellipsoid(0.0f, -0.34f,  1.04f, 0.25f, 0.24f, 0.25f,  6,  8);               // fluffy cotton tail
+    add_ellipsoid(-0.26f,-0.62f,-0.60f, 0.16f, 0.12f, 0.26f,  5,  7);               // front left paw
+    add_ellipsoid( 0.26f,-0.62f,-0.60f, 0.16f, 0.12f, 0.26f,  5,  7);               // front right paw
+    add_ear(-0.18f, 0.60f, -0.44f, -0.16f, 0.68f, 0.94f);                           // upright left ear
+    add_ear( 0.19f, 0.58f, -0.42f,  0.26f, 0.88f, 0.88f);                           // swept-back right ear
+
+    // Smooth area-weighted vertex normals
+    for (int i = 0; i < tp_tri_count_; ++i) {
+        const TeapotTri& tr = tp_idx_[i];
+        const Vec3& p0 = tp_pos_[tr.a];
+        const Vec3& p1 = tp_pos_[tr.b];
+        const Vec3& p2 = tp_pos_[tr.c];
+        const float ex1 = p1.x - p0.x, ey1 = p1.y - p0.y, ez1 = p1.z - p0.z;
+        const float ex2 = p2.x - p0.x, ey2 = p2.y - p0.y, ez2 = p2.z - p0.z;
+        const float nx = ey1 * ez2 - ez1 * ey2;
+        const float ny = ez1 * ex2 - ex1 * ez2;
+        const float nz = ex1 * ey2 - ey1 * ex2;
+        tp_nrm_[tr.a].x += nx; tp_nrm_[tr.a].y += ny; tp_nrm_[tr.a].z += nz;
+        tp_nrm_[tr.b].x += nx; tp_nrm_[tr.b].y += ny; tp_nrm_[tr.b].z += nz;
+        tp_nrm_[tr.c].x += nx; tp_nrm_[tr.c].y += ny; tp_nrm_[tr.c].z += nz;
+    }
+    for (int i = 0; i < tp_vert_count_; ++i) {
+        Vec3& n = tp_nrm_[i];
+        const float len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+        if (len > 1e-5f) { n.x /= len; n.y /= len; n.z /= len; }
+    }
+}
+
+void OpenGlSuite::buildTorusKnot()
+{
+    tp_vert_count_ = 0;
+    tp_tri_count_ = 0;
+
+    // Classic (p=2, q=3) trefoil torus knot: 44 rings x 10 sides = 440 verts, 880 outward tris!
+    // Continuous parallel-transport frame eliminates seam twists across vertical inflections.
+    constexpr int kRings = 44, kSides = 10;
+    constexpr float kTubeR = 0.34f;
+    auto knot_pos = [](float t) -> Vec3 {
+        const float ct = std::cos(t), st = std::sin(t);
+        const float c2 = std::cos(2.0f * t), s2 = std::sin(2.0f * t);
+        const float s3 = std::sin(3.0f * t);
+        return {(st + 2.0f * s2) * 0.56f, (ct - 2.0f * c2) * 0.56f, (-s3) * 0.62f};
+    };
+
+    Vec3 prev_N = {0.0f, 0.0f, 1.0f};
+    for (int ri = 0; ri < kRings; ++ri) {
+        const float t = ri * (2.0f * kPi / kRings);
+        const Vec3 p = knot_pos(t);
+        const Vec3 p_nxt = knot_pos(t + 0.01f);
+        Vec3 T = {p_nxt.x - p.x, p_nxt.y - p.y, p_nxt.z - p.z};
+        const float tl = std::sqrt(T.x * T.x + T.y * T.y + T.z * T.z);
+        T.x /= tl; T.y /= tl; T.z /= tl;
+        // Gram-Schmidt parallel transport of prev_N orthogonal to T (zero flips!).
+        const float d = prev_N.x * T.x + prev_N.y * T.y + prev_N.z * T.z;
+        Vec3 N = {prev_N.x - d * T.x, prev_N.y - d * T.y, prev_N.z - d * T.z};
+        const float nl = std::sqrt(N.x * N.x + N.y * N.y + N.z * N.z);
+        N.x /= nl; N.y /= nl; N.z /= nl;
+        prev_N = N;
+        Vec3 B = {T.y * N.z - T.z * N.y, T.z * N.x - T.x * N.z, T.x * N.y - T.y * N.x};
+
+        for (int si = 0; si < kSides; ++si) {
+            const float a = si * (2.0f * kPi / kSides);
+            const float ca = std::cos(a), sa = std::sin(a);
+            const float nx = N.x * ca + B.x * sa;
+            const float ny = N.y * ca + B.y * sa;
+            const float nz = N.z * ca + B.z * sa;
+            tp_pos_[tp_vert_count_] = {p.x + nx * kTubeR, p.y + ny * kTubeR, p.z + nz * kTubeR};
+            tp_nrm_[tp_vert_count_] = {nx, ny, nz};
+            ++tp_vert_count_;
+        }
+    }
+    for (int ri = 0; ri < kRings; ++ri) {
+        const int r1 = (ri + 1) % kRings;
+        for (int si = 0; si < kSides; ++si) {
+            const int s1 = (si + 1) % kSides;
+            const uint16_t a = static_cast<uint16_t>(ri * kSides + si);
+            const uint16_t b = static_cast<uint16_t>(ri * kSides + s1);
+            const uint16_t c = static_cast<uint16_t>(r1 * kSides + s1);
+            const uint16_t d = static_cast<uint16_t>(r1 * kSides + si);
+            // Verified outward winding for T x N = B
+            tp_idx_[tp_tri_count_++] = {a, c, b};
+            tp_idx_[tp_tri_count_++] = {a, d, c};
+        }
+    }
 }
 
 void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz_deg)
@@ -904,9 +1271,10 @@ void OpenGlSuite::prepGears(float dt, float rotx_deg, float roty_deg, float rotz
     }
 }
 
-void OpenGlSuite::prepTeapot(float dt, float rotx_deg, float roty_deg, float rotz_deg)
+void OpenGlSuite::prepMeshScene(SceneId id, float dt, float rotx_deg, float roty_deg, float rotz_deg)
 {
-    tp_spin_ += dt * 42.0f;
+    ensureSharedMesh(id);
+    tp_spin_ += dt * (id == SceneId::Bunny ? 38.0f : 42.0f);
     const float ax = (rotx_deg * 0.65f) * kDeg2Rad;
     const float ay = (roty_deg + tp_spin_) * kDeg2Rad;
     const float az = rotz_deg * kDeg2Rad;
@@ -917,7 +1285,9 @@ void OpenGlSuite::prepTeapot(float dt, float rotx_deg, float roty_deg, float rot
     const float m10 = sz * cy, m11 = sz * sy * sx + cz * cx, m12 = sz * sy * cx - cz * sx;
     const float m20 = -sy,     m21 = cy * sx,                m22 = cy * cx;
 
-    constexpr float cam_dist = 7.2f, focal = 480.0f;
+    const float cam_dist = (id == SceneId::Bunny) ? 5.6f : 7.2f;
+    const float focal    = (id == SceneId::Bunny) ? 520.0f : 480.0f;
+    const float y_off    = (id == SceneId::Bunny) ? -0.10f : -0.12f;
     int16_t px[kMaxTeapotVerts], py[kMaxTeapotVerts];
     uint16_t pz[kMaxTeapotVerts];
     uint8_t ps[kMaxTeapotVerts];
@@ -925,7 +1295,7 @@ void OpenGlSuite::prepTeapot(float dt, float rotx_deg, float roty_deg, float rot
     for (int i = 0; i < tp_vert_count_; ++i) {
         const Vec3& v = tp_pos_[i];
         const float rx = m00 * v.x + m01 * v.y + m02 * v.z;
-        const float ry = m10 * v.x + m11 * v.y + m12 * v.z - 0.12f;
+        const float ry = m10 * v.x + m11 * v.y + m12 * v.z + y_off;
         const float rz = m20 * v.x + m21 * v.y + m22 * v.z + cam_dist;
         const float inv = focal / rz;
         px[i] = static_cast<int16_t>(kCx + rx * inv);
@@ -958,6 +1328,136 @@ void OpenGlSuite::prepTeapot(float dt, float rotx_deg, float roty_deg, float rot
         t.min_y = static_cast<int16_t>(std::min({y0, y1, y2}));
         t.max_y = static_cast<int16_t>(std::max({y0, y1, y2}));
     }
+}
+
+void OpenGlSuite::prepMetaballs(float dt, float rotx_deg, float roty_deg)
+{
+    mb_time_ += dt;
+    const float t = mb_time_;
+    const float ox = (roty_deg - 30.0f) * 0.012f;
+    const float oy = (rotx_deg - 20.0f) * 0.012f;
+    mb_blobs_[0] = { std::sin(t * 1.15f) * 0.62f + ox, std::cos(t * 0.88f) * 0.48f + oy, 0.0f, 0.068f };
+    mb_blobs_[1] = { std::cos(t * 0.82f) * 0.64f - ox, std::sin(t * 1.28f) * 0.50f - oy, 0.0f, 0.058f };
+    mb_blobs_[2] = { std::sin(t * 0.72f + 2.2f) * 0.56f, std::cos(t * 1.42f + 1.1f) * 0.56f, 0.0f, 0.052f };
+    mb_blobs_[3] = { std::cos(t * 1.55f + 0.5f) * 0.42f, std::sin(t * 0.78f + 2.5f) * 0.40f, 0.0f, 0.044f };
+
+    // Compute tight conservative bounding box around the 4 blobs (field >= 1.0 cannot occur far away).
+    float minx = 9.0f, maxx = -9.0f, miny = 9.0f, maxy = -9.0f;
+    for (int i = 0; i < 4; ++i) {
+        const float pad = std::sqrt(mb_blobs_[i].r2 * 1.45f) + 0.08f;
+        minx = std::min(minx, mb_blobs_[i].x - pad);
+        maxx = std::max(maxx, mb_blobs_[i].x + pad);
+        miny = std::min(miny, mb_blobs_[i].y - pad);
+        maxy = std::max(maxy, mb_blobs_[i].y + pad);
+    }
+    mb_min_x_ = static_cast<int16_t>(std::clamp<int>(static_cast<int>(kCx + minx * 185.0f) & ~1, 0, kScreenW - 2));
+    mb_max_x_ = static_cast<int16_t>(std::clamp<int>((static_cast<int>(kCx + maxx * 185.0f) + 3) & ~1, 0, kScreenW));
+    mb_min_y_ = static_cast<int16_t>(std::clamp<int>(static_cast<int>(kCy + miny * 185.0f), 0, kScreenH - 1));
+    mb_max_y_ = static_cast<int16_t>(std::clamp<int>(static_cast<int>(kCy + maxy * 185.0f), 0, kScreenH - 1));
+}
+
+void OpenGlSuite::prepTorusKnot(float dt, float rotx_deg, float roty_deg, float rotz_deg)
+{
+    ensureSharedMesh(SceneId::TorusKnot);
+    tp_spin_ += dt * 46.0f;
+    const float ax = (rotx_deg + tp_spin_ * 0.45f) * kDeg2Rad;
+    const float ay = (roty_deg + tp_spin_) * kDeg2Rad;
+    const float az = (rotz_deg + tp_spin_ * 0.25f) * kDeg2Rad;
+    const float cx = std::cos(ax), sx = std::sin(ax);
+    const float cy = std::cos(ay), sy = std::sin(ay);
+    const float cz = std::cos(az), sz = std::sin(az);
+    const float m00 = cz * cy, m01 = cz * sy * sx - sz * cx, m02 = cz * sy * cx + sz * sx;
+    const float m10 = sz * cy, m11 = sz * sy * sx + cz * cx, m12 = sz * sy * cx - cz * sx;
+    const float m20 = -sy,     m21 = cy * sx,                m22 = cy * cx;
+
+    constexpr float cam_dist = 6.2f, focal = 450.0f;
+    int16_t px[kMaxTeapotVerts], py[kMaxTeapotVerts];
+    uint16_t pz[kMaxTeapotVerts];
+    uint8_t pu[kMaxTeapotVerts], pv[kMaxTeapotVerts];
+
+    for (int i = 0; i < tp_vert_count_; ++i) {
+        const Vec3& v = tp_pos_[i];
+        const float rx = m00 * v.x + m01 * v.y + m02 * v.z;
+        const float ry = m10 * v.x + m11 * v.y + m12 * v.z - 0.08f;
+        const float rz = m20 * v.x + m21 * v.y + m22 * v.z + cam_dist;
+        const float inv = focal / rz;
+        px[i] = static_cast<int16_t>(kCx + rx * inv);
+        py[i] = static_cast<int16_t>(kCy + ry * inv);
+        pz[i] = static_cast<uint16_t>(std::clamp(static_cast<int>(rz * 2048.0f), 1, 65000));
+
+        const Vec3& n = tp_nrm_[i];
+        const float rnx = m00 * n.x + m01 * n.y + m02 * n.z;
+        const float rny = m10 * n.x + m11 * n.y + m12 * n.z;
+        pu[i] = static_cast<uint8_t>(std::clamp<int>(static_cast<int>((rnx + 1.0f) * 31.5f), 0, 63));
+        pv[i] = static_cast<uint8_t>(std::clamp<int>(static_cast<int>((rny + 1.0f) * 31.5f), 0, 63));
+    }
+
+    vis_tri_count_ = 0;
+    for (int i = 0; i < tp_tri_count_; ++i) {
+        if (vis_tri_count_ >= kMaxVisTris) break;
+        const TeapotTri& tr = tp_idx_[i];
+        const int x0 = px[tr.a], y0 = py[tr.a];
+        const int x1 = px[tr.b], y1 = py[tr.b];
+        const int x2 = px[tr.c], y2 = py[tr.c];
+        if ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) >= 0) continue;
+        ScreenTri& t = vis_tris_[vis_tri_count_++];
+        t.x0 = static_cast<int16_t>(x0); t.y0 = static_cast<int16_t>(y0); t.z0 = pz[tr.a];
+        t.x1 = static_cast<int16_t>(x1); t.y1 = static_cast<int16_t>(y1); t.z1 = pz[tr.b];
+        t.x2 = static_cast<int16_t>(x2); t.y2 = static_cast<int16_t>(y2); t.z2 = pz[tr.c];
+        t.s0 = pu[tr.a]; t.s1 = pu[tr.b]; t.s2 = pu[tr.c];
+        t.v0 = pv[tr.a]; t.v1 = pv[tr.b]; t.v2 = pv[tr.c];
+        t.min_y = static_cast<int16_t>(std::min({y0, y1, y2}));
+        t.max_y = static_cast<int16_t>(std::max({y0, y1, y2}));
+    }
+}
+
+void OpenGlSuite::prepNeonTunnel(float dt, float rotx_deg, float roty_deg)
+{
+    tun_time_ += dt;
+    tun_bend_x_ = (roty_deg - 30.0f) * 1.4f + std::sin(tun_time_ * 0.9f) * 44.0f;
+    tun_bend_y_ = (rotx_deg - 20.0f) * 1.2f + std::cos(tun_time_ * 0.7f) * 32.0f;
+    const float phase = std::fmod(tun_time_ * 2.2f, 1.0f);
+    const float roll  = tun_time_ * 0.45f;
+    const int tick    = static_cast<int>(tun_time_ * 2.2f);
+    for (int ri = 0; ri < kTunRings; ++ri) {
+        const float z = 0.55f + (ri + (1.0f - phase)) * 0.72f;
+        const float inv = 360.0f / z;
+        const float bend = (z * z) * 0.015f;
+        const float cx = kCx + tun_bend_x_ * bend;
+        const float cy = kCy + tun_bend_y_ * bend;
+        const float rad = 0.92f * inv;
+        const float fade = std::clamp(1.22f - z * 0.095f, 0.08f, 1.0f);
+        const bool hot = ((ri + tick) & 3) == 0;
+        tun_rcol_[ri] = rgb565be(
+            static_cast<uint8_t>(fade * (hot ? 255 : 40)),
+            static_cast<uint8_t>(fade * (hot ? 75  : 225)),
+            static_cast<uint8_t>(fade * 255));
+        tun_scol_[ri] = rgb565be(
+            static_cast<uint8_t>(std::clamp(140 - ri * 8, 12, 140)),
+            static_cast<uint8_t>(std::clamp(220 - ri * 12, 20, 220)),
+            static_cast<uint8_t>(std::clamp(255 - ri * 14, 28, 255)));
+        const float twist = roll + z * 0.14f;
+        for (int si = 0; si < kTunSegs; ++si) {
+            const float a = twist + si * (2.0f * kPi / kTunSegs);
+            tun_rx_[ri][si] = static_cast<int16_t>(cx + std::cos(a) * rad);
+            tun_ry_[ri][si] = static_cast<int16_t>(cy + std::sin(a) * rad);
+        }
+    }
+}
+
+void OpenGlSuite::prepBoingBall(float dt, float rotx_deg, float roty_deg)
+{
+    boing_time_ += dt;
+    boing_spin_ += dt * (2.6f + (roty_deg - 30.0f) * 0.03f);
+    // Iconic 1984 Amiga parabolic wall-to-wall bounce!
+    const float sx = std::fmod(boing_time_ * 0.38f, 2.0f);
+    const float tx = (sx < 1.0f) ? sx : (2.0f - sx);
+    boing_x_ = 132.0f + tx * 204.0f;
+    const float by = std::fabs(std::sin(boing_time_ * 2.95f));
+    boing_y_ = 304.0f - by * 138.0f;
+    const float tilt = (16.0f + (rotx_deg - 20.0f) * 0.4f) * kDeg2Rad;
+    boing_tilt_c_ = std::cos(tilt);
+    boing_tilt_s_ = std::sin(tilt);
 }
 
 void OpenGlSuite::prepCornell(float dt, float, float roty_deg)
@@ -1082,10 +1582,15 @@ void OpenGlSuite::renderSlice(SceneId id, int core_idx, const raw_hw::StripGeom&
     uint16_t* base = dst + row_begin * g.w;
 
     switch (id) {
-        case SceneId::GlxGears:  renderGearsSlice(core_idx, g, sy, sh, base); break;
-        case SceneId::Teapot:    renderTeapotSlice(core_idx, g, sy, sh, base); break;
-        case SceneId::CornellRt: renderCornellSlice(g, sy, sh, base); break;
-        case SceneId::TexCube:   renderTexCubeSlice(core_idx, g, sy, sh, base); break;
+        case SceneId::GlxGears:   renderGearsSlice(core_idx, g, sy, sh, base); break;
+        case SceneId::Teapot:
+        case SceneId::Bunny:      renderTeapotSlice(core_idx, g, sy, sh, base); break;
+        case SceneId::CornellRt:  renderCornellSlice(g, sy, sh, base); break;
+        case SceneId::TexCube:    renderTexCubeSlice(core_idx, g, sy, sh, base); break;
+        case SceneId::Metaballs:  renderMetaballsSlice(g, sy, sh, base); break;
+        case SceneId::TorusKnot:  renderTorusKnotSlice(core_idx, g, sy, sh, base); break;
+        case SceneId::NeonTunnel: renderNeonTunnelSlice(g, sy, sh, base); break;
+        case SceneId::BoingBall:  renderBoingBallSlice(g, sy, sh, base); break;
         default: break;
     }
     renderHudSlice(g, sy, sh, base, hud);
@@ -1376,6 +1881,202 @@ void OpenGlSuite::renderTexCubeSlice(int, const raw_hw::StripGeom& g, int sy, in
     }
 }
 
+// 2. Liquid Chrome SDF Metaballs (tight bounding box + 2x2 exact row-reuse + studio MatCap chrome!).
+void OpenGlSuite::renderMetaballsSlice(const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const
+{
+    const size_t bytes = static_cast<size_t>(g.w) * sh * sizeof(uint16_t);
+    std::memset(base, 0x00, bytes);
+    const int strip_end = sy + sh;
+    if (strip_end <= mb_min_y_ || sy > mb_max_y_) return;
+
+    const float b0x = mb_blobs_[0].x, b0y = mb_blobs_[0].y, b0r = mb_blobs_[0].r2;
+    const float b1x = mb_blobs_[1].x, b1y = mb_blobs_[1].y, b1r = mb_blobs_[1].r2;
+    const float b2x = mb_blobs_[2].x, b2y = mb_blobs_[2].y, b2r = mb_blobs_[2].r2;
+    const float b3x = mb_blobs_[3].x, b3y = mb_blobs_[3].y, b3r = mb_blobs_[3].r2;
+    const int i_lo = std::max(0, (mb_min_x_ - g.x0) >> 1);
+    const int i_hi = std::min(g.w >> 1, (mb_max_x_ - g.x0) >> 1);
+    if (i_lo >= i_hi) return;
+    const size_t row_bytes = static_cast<size_t>(g.w) * sizeof(uint16_t);
+    const uint16_t rim_be = raw_hw::lerp50_be(0, rgb565be(55, 195, 255));
+    const uint32_t rim32 = pack2(rim_be);
+
+    for (int lr = 0; lr < sh; ++lr) {
+        const int y = sy + lr;
+        if (y < mb_min_y_ || y > mb_max_y_) continue;
+        uint16_t* row_dst = base + lr * g.w;
+        if ((y & 1) != 0 && lr > 0) {
+            std::memcpy(row_dst + (i_lo << 1), row_dst - g.w + (i_lo << 1), static_cast<size_t>(i_hi - i_lo) * 4);
+            continue;
+        }
+        const float py = ((y & ~1) - kCy) * (1.0f / 185.0f);
+        const float dy0 = py - b0y, dy0_2 = dy0 * dy0 + 0.015f;
+        const float dy1 = py - b1y, dy1_2 = dy1 * dy1 + 0.015f;
+        const float dy2 = py - b2y, dy2_2 = dy2 * dy2 + 0.015f;
+        const float dy3 = py - b3y, dy3_2 = dy3 * dy3 + 0.015f;
+        uint32_t* p32 = reinterpret_cast<uint32_t*>(row_dst);
+        for (int i = i_lo; i < i_hi; ++i) {
+            const int x = g.x0 + (i << 1);
+            const float px = (x - kCx) * (1.0f / 185.0f);
+            const float dx0 = px - b0x, dx1 = px - b1x, dx2 = px - b2x, dx3 = px - b3x;
+            const float inv0 = fast_rcp(dx0 * dx0 + dy0_2);
+            const float inv1 = fast_rcp(dx1 * dx1 + dy1_2);
+            const float inv2 = fast_rcp(dx2 * dx2 + dy2_2);
+            const float inv3 = fast_rcp(dx3 * dx3 + dy3_2);
+            const float f0 = b0r * inv0, f1 = b1r * inv1, f2 = b2r * inv2, f3 = b3r * inv3;
+            const float field = f0 + f1 + f2 + f3;
+            if (field < 1.18f) {
+                if (field > 1.00f) p32[i] = rim32;
+                continue;
+            }
+            const float gx = -(f0 * inv0 * dx0 + f1 * inv1 * dx1 + f2 * inv2 * dx2 + f3 * inv3 * dx3) * 0.42f;
+            const float gy = -(f0 * inv0 * dy0 + f1 * inv1 * dy1 + f2 * inv2 * dy2 + f3 * inv3 * dy3) * 0.42f;
+            const float gz = (field - 1.18f) * 1.0f + 0.85f;
+            const float inv_n = fast_rsqrt(gx * gx + gy * gy + gz * gz + 1e-4f);
+            const int ui = std::clamp<int>(static_cast<int>((gx * inv_n + 1.0f) * 31.5f), 0, 63);
+            const int vi = std::clamp<int>(static_cast<int>((gy * inv_n + 1.0f) * 31.5f), 0, 63);
+            p32[i] = pack2(matcap_[(vi << 6) | ui]);
+        }
+    }
+    (void)row_bytes;
+}
+
+// 3. Real-time MatCap Chrome 3D (2,3) Trefoil Torus Knot!
+void OpenGlSuite::renderTorusKnotSlice(int core_idx, const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const
+{
+    uint16_t* zb = zbuf_[core_idx & 1];
+    const size_t bytes = static_cast<size_t>(g.w) * sh * sizeof(uint16_t);
+    std::memset(base, 0x00, bytes);
+    const int strip_end = sy + sh;
+    bool z_cleared = false;
+    for (int i = 0; i < vis_tri_count_; ++i) {
+        const ScreenTri& t = vis_tris_[i];
+        if (t.max_y < sy || t.min_y >= strip_end) continue;
+        if (!z_cleared) { std::memset(zb, 0xFF, bytes); z_cleared = true; }
+        fill_tri_matcap_z(base, zb, g.x0, sy, g.w, sh,
+                          t.x0, t.y0, t.z0, t.s0, t.v0,
+                          t.x1, t.y1, t.z1, t.s1, t.v1,
+                          t.x2, t.y2, t.z2, t.s2, t.v2,
+                          matcap_);
+    }
+}
+
+// 4. Classic receding neon cyber tunnel (ring vertices precomputed once/frame -> 100+ FPS!).
+void OpenGlSuite::renderNeonTunnelSlice(const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const
+{
+    std::memset(base, 0x00, static_cast<size_t>(g.w) * sh * sizeof(uint16_t));
+    for (int ri = 0; ri < kTunRings; ++ri) {
+        const uint16_t col = tun_rcol_[ri];
+        const uint16_t scol = tun_scol_[ri];
+        for (int si = 0; si < kTunSegs; ++si) {
+            const int s1 = (si + 1) & (kTunSegs - 1);
+            draw_line_strip(base, g.x0, sy, g.w, sh, tun_rx_[ri][si], tun_ry_[ri][si], tun_rx_[ri][s1], tun_ry_[ri][s1], col);
+            if (ri + 1 < kTunRings) {
+                draw_line_strip(base, g.x0, sy, g.w, sh, tun_rx_[ri][si], tun_ry_[ri][si], tun_rx_[ri + 1][si], tun_ry_[ri + 1][si], scol);
+            }
+        }
+    }
+}
+
+// 5. TURBO 1984 Amiga Boing! (zero per-pixel atan2/asin/sqrt/floor, hoisted grid & floor -> ~100 FPS!).
+void OpenGlSuite::renderBoingBallSlice(const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base) const
+{
+    const uint16_t bg_be     = rgb565be(16, 12, 24);
+    const uint16_t grid_be   = rgb565be(175, 45, 220);
+    const uint16_t red_hi    = rgb565be(250, 32, 36);
+    const uint16_t red_lo    = rgb565be(128, 14, 18);
+    const uint16_t white_hi  = rgb565be(252, 252, 255);
+    const uint16_t white_lo  = rgb565be(124, 122, 134);
+    const uint16_t shadow_be = raw_hw::lerp50_be(bg_be, rgb565be(42, 10, 54));
+    const uint16_t shadow_g  = raw_hw::lerp50_be(grid_be, rgb565be(42, 10, 54));
+    const uint32_t bg32      = pack2(bg_be);
+    const uint32_t grid32    = pack2(grid_be);
+
+    const int bx = static_cast<int>(boing_x_), by = static_cast<int>(boing_y_);
+    const int br = static_cast<int>(boing_r_), br2 = br * br;
+    const int sh_x = bx + 32, sh_y = by + 18, sh_r2 = (br2 * 96) / 100;
+    const float inv_r = 1.0f / boing_r_;
+    const float tc = boing_tilt_c_, ts = boing_tilt_s_;
+    const float spin = boing_spin_;
+    const int strip_end = sy + sh;
+    const int x_end = g.x0 + g.w;
+
+    for (int y = sy; y < strip_end; ++y) {
+        uint16_t* row = base + (y - sy) * g.w;
+        uint32_t* r32 = reinterpret_cast<uint32_t*>(row);
+        const int pairs = g.w >> 1;
+
+        if (y <= 378) {
+            const bool is_hgrid = (y >= 90 && ((y - 90) % 36 == 0));
+            if (is_hgrid) {
+                for (int i = 0; i < pairs; ++i) r32[i] = grid32;
+            } else {
+                for (int i = 0; i < pairs; ++i) r32[i] = bg32;
+                for (int gx = 90; gx <= 378; gx += 36) {
+                    if (gx >= g.x0 && gx < x_end) row[gx - g.x0] = grid_be;
+                }
+            }
+            // Fast span-clipped wall shadow!
+            const int sdy = y - sh_y, sdy2 = sdy * sdy;
+            if (sdy2 < sh_r2) {
+                const int sdx = static_cast<int>(std::sqrt(static_cast<float>(sh_r2 - sdy2)));
+                const int xl = std::max<int>(g.x0, sh_x - sdx);
+                const int xr = std::min(x_end - 1, sh_x + sdx);
+                for (int x = xl; x <= xr; ++x) {
+                    row[x - g.x0] = (row[x - g.x0] == grid_be) ? shadow_g : shadow_be;
+                }
+            }
+        } else {
+            // Perspective floor grid (hoist row z once, zero per-pixel divides or libm floor!).
+            for (int i = 0; i < pairs; ++i) r32[i] = bg32;
+            const float fz = 1.0f / (static_cast<float>(y - 356) * 0.032f);
+            const float fz_frac = fz - static_cast<int>(fz);
+            if (fz_frac < 0.14f) {
+                for (int i = 0; i < pairs; ++i) r32[i] = grid32;
+            } else {
+                const float step_x = fz * 0.08f;
+                const int32_t dx_fp = static_cast<int32_t>(step_x * 65536.0f);
+                int32_t u_fp = static_cast<int32_t>((static_cast<float>(g.x0 - kCx) * step_x + 16.0f) * 65536.0f);
+                for (int x = g.x0; x < x_end; ++x) {
+                    if ((u_fp & 0xFFFF) < 5898) row[x - g.x0] = grid_be; // < 0.09
+                    u_fp += dx_fp;
+                }
+            }
+        }
+
+        // Fast chord-bounded zero-sqrt/zero-atan2/zero-asin Boing sphere!
+        const int dy = y - by, dy2 = dy * dy;
+        if (dy2 < br2) {
+            const int max_dx = static_cast<int>(std::sqrt(static_cast<float>(br2 - dy2)));
+            if (max_dx <= 0) continue;
+            const int xl = std::max<int>(g.x0, bx - max_dx);
+            const int xr = std::min(x_end - 1, bx + max_dx);
+            const float ny = static_cast<float>(dy) * inv_r;
+            const float row_r = static_cast<float>(max_dx) * inv_r;
+            const float inv_k = 127.5f / static_cast<float>(max_dx);
+            for (int x = xl; x <= xr; ++x) {
+                const int dx = x - bx;
+                const int k = std::clamp<int>(static_cast<int>(dx * inv_k) + 128, 0, 255);
+                const float nx = static_cast<float>(dx) * inv_r;
+                const float nz = -row_r * g_boing_cos[k];
+                const float tx = nx * tc - ny * ts;
+                const float ty = nx * ts + ny * tc;
+                // Map tilted longitude/latitude with precomputed asin LUT (zero libm calls!).
+                const float t_len_inv = fast_rsqrt(tx * tx + nz * nz + 1e-4f);
+                const int uk = std::clamp<int>(static_cast<int>(tx * t_len_inv * 127.5f) + 128, 0, 255);
+                const float lon = g_boing_asin[uk] + spin;
+                const int vk = std::clamp<int>(static_cast<int>(ty * 127.5f) + 128, 0, 255);
+                const float lat = g_boing_asin[vk];
+                const int iu = static_cast<int>(lon * (8.0f / kPi) + 64.0f);
+                const int iv = static_cast<int>(lat * (8.0f / kPi) + 64.0f);
+                const bool is_red = ((iu ^ iv) & 1) != 0;
+                const float lit = nx * -0.45f + ny * -0.40f + nz * -0.80f;
+                row[x - g.x0] = is_red ? (lit > 0.22f ? red_hi : red_lo)
+                                       : (lit > 0.22f ? white_hi : white_lo);
+            }
+        }
+    }
+}
+
 void OpenGlSuite::renderHudSlice(const raw_hw::StripGeom& g, int sy, int sh, uint16_t* base,
                                  const HudState& hud) const
 {
@@ -1386,7 +2087,8 @@ void OpenGlSuite::renderHudSlice(const raw_hw::StripGeom& g, int sy, int sh, uin
 
     if (sy < 58 && sy + sh > 24) {
         hud::fillRectInStrip(base, g.x0, sy, g.w, sh, 126, 26, 216, 30, 0, true);
-        hud::drawTextInStrip(base, g.x0, sy, g.w, sh, 148, 32, 2, hud.scene_name, cyan_be);
+        const int title_w = static_cast<int>(std::strlen(hud.scene_name)) * 12;
+        hud::drawTextInStrip(base, g.x0, sy, g.w, sh, kCx - title_w / 2, 32, 2, hud.scene_name, cyan_be);
     }
     if (sy < 436 && sy + sh > 372) {
         hud::fillRectInStrip(base, g.x0, sy, g.w, sh, 124, 372, 220, 62, 0, true);

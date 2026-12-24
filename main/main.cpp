@@ -70,7 +70,7 @@ void worker_entry(void*)
 
 extern "C" void app_main(void)
 {
-    ESP_LOGI(kTag, "=== M5StopWatch Bare-Metal OpenGL 4-in-1 Suite ===");
+    ESP_LOGI(kTag, "=== M5StopWatch Bare-Metal OpenGL 9-in-1 Suite ===");
     ESP_LOGI(kTag, "Free internal SRAM before init: %u bytes",
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
 
@@ -192,8 +192,9 @@ extern "C" void app_main(void)
             const int slot = hw.nextSlot();
             uint16_t* dst = hw.acquireSlot(slot, dma_wait_us);
             const auto& g = hw.strip(s);
-            // Keep Cornell RT split even-aligned (16 vs 18) so Core 1 never re-traces an odd row!
-            const int mid = (scene == glx::SceneId::CornellRt) ? ((g.h / 2) & ~1) : (g.h / 2);
+            // Keep 2x2 ray/field scenes even-aligned (16 vs 18) so Core 1 never re-traces an odd row!
+            const int mid = (scene == glx::SceneId::CornellRt || scene == glx::SceneId::Metaballs)
+                ? ((g.h / 2) & ~1) : (g.h / 2);
 
             const int64_t t_rast = esp_timer_get_time();
             if (mid > 0) {
