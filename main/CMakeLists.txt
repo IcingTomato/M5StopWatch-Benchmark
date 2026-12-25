@@ -3,12 +3,8 @@ idf_component_register(
         "main.cpp"
         "clay_engine.cpp"
         "co5300_raw.cpp"
-        "imu_tilt.cpp"
-        "bmi270/bmi2.c"
-        "bmi270/bmi270.c"
     INCLUDE_DIRS
         "."
-        "bmi270"
     REQUIRES
         esp_driver_spi
         esp_driver_i2c

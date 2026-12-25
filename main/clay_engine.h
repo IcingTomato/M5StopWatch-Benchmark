@@ -4,23 +4,11 @@
 
 namespace clay3d {
 
-enum class Backdrop : uint8_t {
-    StudioBright = 0,  // Clean museum white studio
-    OledSpotlight = 1, // Pure AMOLED black dramatic warm spotlight
-    CozyPastel = 2,    // Sunny pastel room + warm tabletop floor
-};
-
 struct AnimState {
     float time_s = 0.0f;
     float yaw_rad = 0.0f;
     float pitch_rad = 0.06f;
-    float gyro_yaw = 0.0f;
-    float gyro_pitch = 0.0f;
-    float gyro_vel = 0.0f;
     float pet_pulse = 0.0f;
-    float gaze_x = 0.0f;
-    float gaze_y = 0.0f;
-    Backdrop backdrop = Backdrop::StudioBright;
 };
 
 struct HeartParticle {
@@ -78,10 +66,8 @@ private:
     uint16_t* mat_eye_    = nullptr; // 32 x 32 = 2 KB
     uint16_t* mat_pupil_  = nullptr; // 32 x 32 = 2 KB
 
-    // Precomputed studio white radial & shadow LUTs (RGB565 big-endian, 32-bit packed pairs!)
-    uint16_t studio_bg_be_[64] = {};
-    uint32_t studio_bg_be32_[64] = {};
-    uint16_t studio_sh_be_[64] = {};
+    // Precomputed subtle warm floor spotlight LUT on pure AMOLED black (RGB565 big-endian)
+    uint16_t spot_glow_be_[64] = {};
     uint8_t y_to_sub_[466] = {};
 
     // Mesh copies resident in Internal SRAM (zero Flash cache misses!)
@@ -132,13 +118,11 @@ private:
         int64_t t_start_us;
     } xf_{};
 
-    Backdrop cur_bg_ = Backdrop::StudioBright;
     int split_x_ = 234;
     int shadow_cx_ = 234;
     int shadow_cy_ = 368;
     int shadow_rx_ = 122;
     int shadow_ry_ = 36;
-    float shadow_strength_ = 0.24f;
 };
 
 } // namespace clay3d

@@ -106,38 +106,6 @@ constexpr uint16_t kHeartMask[8] = {
     0b011111110, 0b001111100, 0b000111000, 0b000010000,
 };
 
-// Ultra-fast 8-pixel 32-bit radial studio vignette span fill [lx_start .. lx_end)
-static inline void IRAM_ATTR fillStudioSpan(uint16_t* row, int x0, int lx_start, int lx_end, int dy2,
-                                            const uint16_t* bg_lut, const uint32_t* bg_lut32) {
-    int lx = lx_start;
-    if (lx >= lx_end) return;
-    int dx_c = (x0 + lx) - (kScreenW / 2);
-    if ((reinterpret_cast<uintptr_t>(row + lx) & 2u) && lx < lx_end) {
-        const int idx = (dx_c * dx_c + dy2) >> 11;
-        row[lx++] = bg_lut[idx < 63 ? idx : 63];
-        ++dx_c;
-    }
-    int dx_mid = dx_c + 4;
-    int r2_acc = dx_mid * dx_mid + dy2;
-    int r2_step = (dx_mid << 4) + 64; // (dx+8)^2 - dx^2 = 16*dx + 64
-    for (; lx + 8 <= lx_end; lx += 8) {
-        const int idx = r2_acc >> 11;
-        const uint32_t c32 = bg_lut32[idx < 63 ? idx : 63];
-        uint32_t* p32 = reinterpret_cast<uint32_t*>(row + lx);
-        p32[0] = c32;
-        p32[1] = c32;
-        p32[2] = c32;
-        p32[3] = c32;
-        r2_acc += r2_step;
-        r2_step += 128;
-    }
-    dx_c = (x0 + lx) - (kScreenW / 2);
-    for (; lx < lx_end; ++lx, ++dx_c) {
-        const int idx = (dx_c * dx_c + dy2) >> 11;
-        row[lx] = bg_lut[idx < 63 ? idx : 63];
-    }
-}
-
 } // namespace
 
 int ClayEngine::vertCount() const { return dog_mesh::kVertCount; }
@@ -204,18 +172,11 @@ void ClayEngine::buildMatcaps() {
     const Vec3 viewDir = {0.0f, 0.0f, 1.0f};
     const Vec3 hKey = norm3({keyDir.x + viewDir.x, keyDir.y + viewDir.y, keyDir.z + viewDir.z});
 
+    // Pre-swapped 64-level warm floor spotlight glow on pure AMOLED #000000 black (zero pack565 per pixel!)
     for (int i = 0; i < 64; ++i) {
-        const int v = std::min(22, i);
-        const uint16_t c = bswap16(pack565(253 - v, 252 - v, 250 - (v * 9) / 10));
-        studio_bg_be_[i] = c;
-        studio_bg_be32_[i] = static_cast<uint32_t>(c) | (static_cast<uint32_t>(c) << 16);
-
-        const float k = static_cast<float>(i) * (1.0f / 63.0f);
-        const float sh = k * k * 0.24f;
-        const int sr = static_cast<int>(246.0f * (1.0f - sh * 0.78f));
-        const int sg = static_cast<int>(245.0f * (1.0f - sh * 0.86f));
-        const int sb = static_cast<int>(243.0f * (1.0f - sh * 1.00f));
-        studio_sh_be_[i] = bswap16(pack565(sr, sg, sb));
+        const int g = i * 4;
+        const int glow = (g * g) >> 11;
+        spot_glow_be_[i] = bswap16(pack565(glow * 2, (glow * 3) >> 1, glow >> 1));
     }
 
     for (int vy = 0; vy < kMatSize; ++vy) {
@@ -273,7 +234,6 @@ void ClayEngine::buildMatcaps() {
 
 void ClayEngine::beginPrepare(const AnimState& anim) {
     xf_.t_start_us = esp_timer_get_time();
-    cur_bg_ = anim.backdrop;
 
     const float t = anim.time_s;
     const float breathe = std::sin(t * 2.5f);
@@ -289,13 +249,12 @@ void ClayEngine::beginPrepare(const AnimState& anim) {
         scaleXZ -= sq * 0.07f;
     }
 
-    const float ear_wob = std::sin(t * 3.0f) * 0.022f + clampf(anim.gyro_vel * 0.05f, -0.07f, 0.07f)
-                        + std::sin(t * 16.0f) * anim.pet_pulse * 0.05f;
+    const float ear_wob = std::sin(t * 3.0f) * 0.022f + std::sin(t * 16.0f) * anim.pet_pulse * 0.05f;
     const float tail_wag = std::sin(t * (anim.pet_pulse > 0.1f ? 16.0f : 5.2f))
                          * (anim.pet_pulse > 0.1f ? 0.12f : 0.06f);
 
-    const float yaw = anim.yaw_rad + anim.gyro_yaw * 0.42f;
-    const float pitch = clampf(anim.pitch_rad + anim.gyro_pitch * 0.28f, -0.65f, 0.85f);
+    const float yaw = anim.yaw_rad;
+    const float pitch = clampf(anim.pitch_rad, -0.65f, 0.85f);
     const float cy = std::cos(yaw), sy = std::sin(yaw);
     const float cp = std::cos(pitch), sp = std::sin(pitch);
 
@@ -345,7 +304,6 @@ void ClayEngine::beginPrepare(const AnimState& anim) {
         const float hopScale = 1.0f - jumpY * 1.4f;
         shadow_rx_ = std::max(36, static_cast<int>(126.0f * hopScale));
         shadow_ry_ = std::max(14, static_cast<int>((22.0f + std::fabs(sp) * 56.0f) * hopScale));
-        shadow_strength_ = clampf(0.24f * hopScale, 0.08f, 0.26f);
     }
 }
 
@@ -684,103 +642,33 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
         }
     }
 
+    // Pure AMOLED #000000 black background + ultra-fast LUT spotlight halo under sitting base!
     const int scx = shadow_cx_;
     const int scy = shadow_cy_;
     const int inv_rx2 = (1 << 20) / std::max(1, shadow_rx_ * shadow_rx_);
     const int inv_ry2 = (1 << 20) / std::max(1, shadow_ry_ * shadow_ry_);
-    const int sh_max = static_cast<int>(shadow_strength_ * 256.0f);
-    const uint16_t* const bg_lut = studio_bg_be_;
-    const uint32_t* const bg_lut32 = studio_bg_be32_;
-    const uint16_t* const sh_lut = studio_sh_be_;
+    const uint16_t* const glow_lut = spot_glow_be_;
+    const size_t row_bytes = static_cast<size_t>(w) * sizeof(uint16_t);
 
     for (int ly = 0; ly < h; ++ly) {
         const int sy = y0 + ly;
-        const int dy_c = sy - (kScreenH / 2);
-        const int dy2 = dy_c * dy_c;
         const int dy_s = sy - scy;
         const int sy_term = dy_s * dy_s * inv_ry2;
-        const bool maybe_shadow = (sy_term < (1 << 20));
         uint16_t* const row = dst_be + ly * dst_stride;
 
-        if (cur_bg_ == Backdrop::OledSpotlight) {
-            if (!maybe_shadow) {
-                std::memset(row, 0, static_cast<size_t>(w) * sizeof(uint16_t));
-            } else {
-                const float rem = 1.0f - static_cast<float>(sy_term) * (1.0f / 1048576.0f);
-                const int hw = static_cast<int>(std::sqrt(std::max(0.0f, rem)) * shadow_rx_) + 1;
-                const int s0 = clampi((scx - hw) - x0, 0, w);
-                const int s1 = clampi((scx + hw) - x0, 0, w);
-                if (s0 > 0) std::memset(row, 0, static_cast<size_t>(s0) * sizeof(uint16_t));
-                if (s1 < w) std::memset(row + s1, 0, static_cast<size_t>(w - s1) * sizeof(uint16_t));
-                for (int lx = s0; lx < s1; ++lx) {
-                    const int dx_s = (x0 + lx) - scx;
-                    const int d2 = (dx_s * dx_s * inv_rx2 + sy_term) >> 12;
-                    if (d2 >= 256) {
-                        row[lx] = 0x0000;
-                    } else {
-                        const int g = 256 - d2;
-                        const int glow = (g * g) >> 11;
-                        row[lx] = bswap16(pack565(glow * 2, (glow * 3) >> 1, glow >> 1));
-                    }
-                }
-            }
-        } else if (cur_bg_ == Backdrop::StudioBright) {
-            if (!maybe_shadow) {
-                fillStudioSpan(row, x0, 0, w, dy2, bg_lut, bg_lut32);
-            } else {
-                // Only compute shadow inside exact ellipse horizontal span; burst-fill left & right flanks!
-                const float rem = 1.0f - static_cast<float>(sy_term) * (1.0f / 1048576.0f);
-                const int hw = static_cast<int>(std::sqrt(std::max(0.0f, rem)) * shadow_rx_) + 1;
-                const int s0 = clampi((scx - hw) - x0, 0, w);
-                const int s1 = clampi((scx + hw) - x0, 0, w);
-                fillStudioSpan(row, x0, 0, s0, dy2, bg_lut, bg_lut32);
-                fillStudioSpan(row, x0, s1, w, dy2, bg_lut, bg_lut32);
-                for (int lx = s0; lx < s1; ++lx) {
-                    const int dx_s = (x0 + lx) - scx;
-                    const int d2 = (dx_s * dx_s * inv_rx2 + sy_term) >> 12;
-                    if (d2 >= 256) {
-                        const int dx_c = (x0 + lx) - (kScreenW / 2);
-                        const int idx = (dx_c * dx_c + dy2) >> 11;
-                        row[lx] = bg_lut[idx < 63 ? idx : 63];
-                    } else {
-                        row[lx] = sh_lut[(255 - d2) >> 2];
-                    }
-                }
-            }
+        if (sy_term >= (1 << 20)) {
+            std::memset(row, 0, row_bytes);
         } else {
-            const bool is_floor = (sy >= scy - 26);
-            if (!is_floor) {
-                const int grad = sy >> 3;
-                const uint16_t c0 = bswap16(pack565(252 - (grad >> 1), 246 - (grad >> 2), 228));
-                const uint16_t c1 = bswap16(pack565(236 - (grad >> 1), 245 - (grad >> 2), 255));
-                for (int lx = 0; lx < w; ++lx) row[lx] = (((x0 + lx) >> 4) & 1) ? c1 : c0;
-            } else {
-                const int fy = (sy - (scy - 26)) >> 2;
-                const int br = 244 - std::min(24, fy);
-                const int bg = 214 - std::min(28, fy);
-                const int bb = 164 - std::min(30, fy);
-                const uint16_t flat = bswap16(pack565(br, bg, bb));
-                const uint32_t flat32 = static_cast<uint32_t>(flat) | (static_cast<uint32_t>(flat) << 16);
-                if (!maybe_shadow) {
-                    int lx = 0;
-                    if ((reinterpret_cast<uintptr_t>(row) & 2u) && lx < w) row[lx++] = flat;
-                    for (; lx + 2 <= w; lx += 2) *reinterpret_cast<uint32_t*>(row + lx) = flat32;
-                    if (lx < w) row[lx] = flat;
-                } else {
-                    for (int lx = 0; lx < w; ++lx) {
-                        const int dx_s = (x0 + lx) - scx;
-                        const int d2 = (dx_s * dx_s * inv_rx2 + sy_term) >> 12;
-                        if (d2 >= 256) {
-                            row[lx] = flat;
-                        } else {
-                            const int k = 256 - d2;
-                            const int sh = (k * k * sh_max) >> 16;
-                            row[lx] = bswap16(pack565(br - ((br * sh * 3) >> 10),
-                                                      bg - ((bg * sh * 7) >> 11),
-                                                      bb - ((bb * sh) >> 8)));
-                        }
-                    }
-                }
+            const float rem = 1.0f - static_cast<float>(sy_term) * (1.0f / 1048576.0f);
+            const int hw = static_cast<int>(std::sqrt(std::max(0.0f, rem)) * shadow_rx_) + 1;
+            const int s0 = clampi((scx - hw) - x0, 0, w);
+            const int s1 = clampi((scx + hw) - x0, 0, w);
+            if (s0 > 0) std::memset(row, 0, static_cast<size_t>(s0) * sizeof(uint16_t));
+            if (s1 < w) std::memset(row + s1, 0, static_cast<size_t>(w - s1) * sizeof(uint16_t));
+            for (int lx = s0; lx < s1; ++lx) {
+                const int dx_s = (x0 + lx) - scx;
+                const int d2 = (dx_s * dx_s * inv_rx2 + sy_term) >> 12;
+                row[lx] = (d2 >= 256) ? 0x0000 : glow_lut[(255 - d2) >> 2];
             }
         }
     }
@@ -963,9 +851,8 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
         }
     }
 
-    const bool dark_bg = (cur_bg_ == Backdrop::OledSpotlight);
-    const uint16_t fg_be = dark_bg ? bswap16(pack565(255, 240, 180)) : bswap16(pack565(255, 255, 255));
-    const uint16_t ol_be = dark_bg ? bswap16(pack565(20, 14, 10)) : bswap16(pack565(68, 44, 24));
+    const uint16_t fg_be = bswap16(pack565(255, 240, 180));
+    const uint16_t ol_be = bswap16(pack565(20, 14, 10));
     auto drawTxt = [&](int screen_y, const char* txt) {
         if (!txt || !txt[0]) return;
         constexpr int scale = 2;

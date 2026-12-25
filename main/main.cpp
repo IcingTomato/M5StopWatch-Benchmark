@@ -1,12 +1,10 @@
 #include "clay_engine.h"
 #include "co5300_raw.h"
-#include "imu_tilt.h"
 
 #include <driver/usb_serial_jtag.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <algorithm>
 #include <cmath>
@@ -20,7 +18,6 @@ constexpr const char* kTag = "YDOG3D";
 constexpr int kMaxHearts = 8;
 
 raw_hw::Co5300Raw g_disp;
-imu_tilt::ImuTilt g_imu;
 clay3d::ClayEngine g_engine;
 
 TaskHandle_t g_main_task = nullptr;
@@ -58,15 +55,14 @@ void IRAM_ATTR worker_task(void*) {
     }
 }
 
-// Interactive state
+// Interactive state (pure AMOLED black, zero IMU!)
 clay3d::AnimState g_anim{};
 clay3d::HeartParticle g_hearts[kMaxHearts]{};
-bool g_auto_spin = false; // Default: hero 3/4 clay showcase matching user's photo! Drag or BtnA to spin 360!
-bool g_gyro_on = true;
+bool g_auto_spin = false;
 bool g_show_hud = true;
 float g_yaw_vel = 0.0f;
 float g_pitch_vel = 0.0f;
-float g_banner_until_s = 3.0f;
+float g_banner_until_s = 2.6f;
 char g_banner_txt[40] = "YELLOW DOG 3D";
 
 // Stats
@@ -76,15 +72,6 @@ float g_fps_win_s = 0.0f;
 clay3d::RenderStats g_rstats{};
 uint32_t g_last_render_us = 0;
 uint32_t g_last_wait_us = 0;
-imu_tilt::Sample g_imu_sample{};
-
-const char* backdrop_name(clay3d::Backdrop b) {
-    switch (b) {
-        case clay3d::Backdrop::StudioBright: return "STUDIO";
-        case clay3d::Backdrop::OledSpotlight: return "SPOTLIGHT";
-        default: return "COZY ROOM";
-    }
-}
 
 void trigger_pet(float now_s) {
     g_anim.pet_pulse = 1.0f;
@@ -107,7 +94,7 @@ void trigger_pet(float now_s) {
 void print_stat() {
     std::printf(
         "STAT fps=%.1f prep_ms=%.2f render_ms=%.2f bg_ms=%.2f tri_ms=%.2f wait_ms=%.2f vis_tri=%d bins=%d "
-        "yaw=%.1f pitch=%.1f spin=%d bg=%s gyro=%d tilt=%.2f,%.2f\n",
+        "yaw=%.1f pitch=%.1f spin=%d\n",
         static_cast<double>(g_fps),
         static_cast<double>(g_rstats.prep_us) * 0.001,
         static_cast<double>(g_last_render_us) * 0.001,
@@ -117,9 +104,7 @@ void print_stat() {
         g_rstats.visible_tris, g_rstats.binned_entries,
         static_cast<double>(g_anim.yaw_rad * 57.2958f),
         static_cast<double>(g_anim.pitch_rad * 57.2958f),
-        g_auto_spin ? 1 : 0, backdrop_name(g_anim.backdrop),
-        g_gyro_on ? 1 : 0,
-        static_cast<double>(g_anim.gyro_yaw), static_cast<double>(g_anim.gyro_pitch));
+        g_auto_spin ? 1 : 0);
 }
 
 void handle_cmd(const char* line, float now_s) {
@@ -136,27 +121,20 @@ void handle_cmd(const char* line, float now_s) {
         std::printf("ACK ANGLE %.1f %.1f\n", static_cast<double>(fy), static_cast<double>(fp));
     } else if (std::sscanf(line, "CMD SPIN %d", &a) == 1) {
         g_auto_spin = (a != 0);
-        std::snprintf(g_banner_txt, sizeof(g_banner_txt), g_auto_spin ? "360 SPIN" : "3/4 POSE");
+        std::snprintf(g_banner_txt, sizeof(g_banner_txt), g_auto_spin ? "360 SPIN" : "FRONT POSE");
         g_banner_until_s = now_s + 2.0f;
         std::printf("ACK SPIN %d\n", g_auto_spin ? 1 : 0);
-    } else if (std::sscanf(line, "CMD BG %d", &a) == 1) {
-        g_anim.backdrop = static_cast<clay3d::Backdrop>(((a % 3) + 3) % 3);
-        std::snprintf(g_banner_txt, sizeof(g_banner_txt), "%s", backdrop_name(g_anim.backdrop));
-        g_banner_until_s = now_s + 2.0f;
-        std::printf("ACK BG %s\n", backdrop_name(g_anim.backdrop));
     } else if (std::strcmp(line, "CMD PET") == 0) {
         trigger_pet(now_s);
         std::printf("ACK PET\n");
-    } else if (std::sscanf(line, "CMD GYRO %d", &a) == 1) {
-        g_gyro_on = (a != 0);
-        std::printf("ACK GYRO %d\n", g_gyro_on ? 1 : 0);
     } else if (std::sscanf(line, "CMD HUD %d", &a) == 1) {
         g_show_hud = (a != 0);
         std::printf("ACK HUD %d\n", g_show_hud ? 1 : 0);
     } else if (std::strcmp(line, "CMD ZERO") == 0) {
-        g_imu.recalibrate();
         g_anim.yaw_rad = 0.0f;
         g_anim.pitch_rad = 0.06f;
+        g_yaw_vel = 0.0f;
+        g_pitch_vel = 0.0f;
         std::printf("ACK ZERO\n");
     } else if (std::strcmp(line, "CMD STAT") == 0) {
         print_stat();
@@ -188,12 +166,11 @@ extern "C" void app_main(void) {
     usb_serial_jtag_driver_config_t usb_cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     usb_serial_jtag_driver_install(&usb_cfg);
 
-    ESP_LOGI(kTag, "Starting 100%% Original Yellow Dog 3D Clay Engine on M5StopWatch (468x466 AMOLED)");
+    ESP_LOGI(kTag, "Starting Yellow Dog 3D (Pure AMOLED Black, No IMU, 468x466)");
     if (!g_disp.init(80000000)) {
         ESP_LOGE(kTag, "CO5300 init failed");
         return;
     }
-    g_imu.init(g_disp.i2cBus());
     if (!g_engine.init()) {
         ESP_LOGE(kTag, "ClayEngine init failed");
         return;
@@ -206,7 +183,6 @@ extern "C" void app_main(void) {
     float prev_s = 0.0f;
     float last_log_s = 0.0f;
     uint64_t last_touch_us = 0;
-    uint64_t last_imu_us = 0;
     raw_hw::TouchState last_touch{};
 
     bool prev_touch = false;
@@ -226,12 +202,13 @@ extern "C" void app_main(void) {
 
         poll_serial(now_s);
 
-        // Time-paced non-overlapping 40 Hz I2C reads: max 1 sensor per frame, 0 I2C on 60%+ of frames at 70+ FPS!
+        // Adaptive touch/button poll (60 Hz while dragging, 30 Hz idle -> near-zero I2C overhead, zero IMU!)
+        const uint64_t poll_interval = last_touch.pressed ? 16000u : 33000u;
         raw_hw::TouchState touch = last_touch;
         raw_hw::InputEvent ev = raw_hw::InputEvent::None;
         bool polled_touch = false;
         float touch_dt = dt;
-        if (now_us - last_touch_us >= 25000u) {
+        if (now_us - last_touch_us >= poll_interval) {
             touch_dt = std::clamp(static_cast<float>(now_us - last_touch_us) * 1e-6f, 0.010f, 0.08f);
             last_touch_us = now_us;
             ev = g_disp.pollInput(now_us, touch);
@@ -240,14 +217,10 @@ extern "C" void app_main(void) {
         } else {
             touch.dx = 0;
             touch.dy = 0;
-            if (now_us - last_imu_us >= 25000u) {
-                const float imu_dt = std::clamp(static_cast<float>(now_us - last_imu_us) * 1e-6f, 0.010f, 0.08f);
-                last_imu_us = now_us;
-                g_imu_sample = g_imu.update(imu_dt);
-            }
         }
+
         if (ev == raw_hw::InputEvent::PrevScene) {
-            // BtnA: toggle 360 turntable spin vs crisp front pose
+            // BtnA: toggle 360 turntable spin vs front pose
             g_auto_spin = !g_auto_spin;
             if (!g_auto_spin) {
                 g_anim.yaw_rad = 0.0f;
@@ -256,13 +229,12 @@ extern "C" void app_main(void) {
                 g_pitch_vel = 0.0f;
             }
             std::snprintf(g_banner_txt, sizeof(g_banner_txt), g_auto_spin ? "360 SPIN" : "FRONT POSE");
-            g_banner_until_s = now_s + 2.2f;
+            g_banner_until_s = now_s + 2.0f;
         } else if (ev == raw_hw::InputEvent::NextScene) {
-            // BtnB: cycle Studio Bright -> OLED Spotlight -> Cozy Pastel Room
-            const int next_bg = (static_cast<int>(g_anim.backdrop) + 1) % 3;
-            g_anim.backdrop = static_cast<clay3d::Backdrop>(next_bg);
-            std::snprintf(g_banner_txt, sizeof(g_banner_txt), "%s", backdrop_name(g_anim.backdrop));
-            g_banner_until_s = now_s + 2.2f;
+            // BtnB: toggle FPS HUD on/off
+            g_show_hud = !g_show_hud;
+            std::snprintf(g_banner_txt, sizeof(g_banner_txt), g_show_hud ? "HUD ON" : "HUD OFF");
+            g_banner_until_s = now_s + 1.4f;
         }
 
         if (touch.pressed) {
@@ -282,12 +254,8 @@ extern "C" void app_main(void) {
                     g_pitch_vel = dy * 0.008f / touch_dt;
                 }
             }
-            // Eyes curiously follow your finger!
-            g_anim.gaze_x = std::clamp((touch.x - 234.0f) / 140.0f, -1.0f, 1.0f);
-            g_anim.gaze_y = std::clamp((200.0f - touch.y) / 140.0f, -1.0f, 1.0f);
         } else {
             if (prev_touch && touch_drag_dist <= 16.0f) {
-                // Quick tap -> pet the yellow dog!
                 (void)touch_start_x;
                 (void)touch_start_y;
                 trigger_pet(now_s);
@@ -296,7 +264,6 @@ extern "C" void app_main(void) {
                 g_anim.yaw_rad += 0.65f * dt;
                 g_anim.pitch_rad += (0.14f - g_anim.pitch_rad) * 2.5f * dt;
             } else {
-                // Buttery coasting inertia after touch spin
                 g_anim.yaw_rad += g_yaw_vel * dt;
                 g_anim.pitch_rad = std::clamp(g_anim.pitch_rad + g_pitch_vel * dt, -0.55f, 0.72f);
                 const float damp = std::exp(-5.0f * dt);
@@ -305,26 +272,6 @@ extern "C" void app_main(void) {
             }
         }
         prev_touch = touch.pressed;
-
-        // Smoothly apply latest BMI270 sample (updated at 40 Hz above)
-        if (g_gyro_on && g_imu_sample.ok) {
-            g_anim.gyro_yaw = g_imu_sample.yaw_norm;
-            g_anim.gyro_pitch = g_imu_sample.pitch_norm;
-            g_anim.gyro_vel = (g_imu_sample.gy_dps + g_imu_sample.gz_dps * 0.5f) * 0.02f;
-            if (!touch.pressed) {
-                // Pupils glance gently toward tilt direction!
-                g_anim.gaze_x += (g_imu_sample.yaw_norm * 0.75f - g_anim.gaze_x) * 0.15f;
-                g_anim.gaze_y += (-g_imu_sample.pitch_norm * 0.60f - g_anim.gaze_y) * 0.15f;
-            }
-        } else {
-            g_anim.gyro_yaw = 0.0f;
-            g_anim.gyro_pitch = 0.0f;
-            g_anim.gyro_vel = 0.0f;
-            if (!touch.pressed) {
-                g_anim.gaze_x += (std::sin(now_s * 0.7f) * 0.35f - g_anim.gaze_x) * 0.06f;
-                g_anim.gaze_y += (0.0f - g_anim.gaze_y) * 0.08f;
-            }
-        }
 
         // Advance pet bounce & floating heart particles
         g_anim.time_s = now_s;
@@ -340,7 +287,7 @@ extern "C" void app_main(void) {
             }
         }
 
-        // Core 0 + Core 1: parallel vertex transform AND parallel triangle cull/count!
+        // Core 0 + Core 1: parallel vertex transform & parallel triangle cull!
         g_engine.beginPrepare(g_anim);
         const int v_mid = g_engine.vertCount() / 2;
         g_job_c1.cmd = WorkerCmd::TransformVerts;
@@ -365,7 +312,7 @@ extern "C" void app_main(void) {
         std::strncpy(ov.banner_text, g_banner_txt, sizeof(ov.banner_text) - 1);
         ov.banner_text[sizeof(ov.banner_text) - 1] = '\0';
 
-        // Core 0 & Core 1: split every circular strip into 2 exact sub-strips & stream to CO5300 QSPI DMA!
+        // Core 0 & Core 1: dynamic L/R 50/50 split & stream to CO5300 QSPI DMA!
         uint32_t wait_te_us = 0, wait_slot_us = 0;
         uint32_t bg_us_c0 = 0, tri_us_c0 = 0;
         const int64_t t_ren0 = esp_timer_get_time();
@@ -377,7 +324,6 @@ extern "C" void app_main(void) {
             const int slot = g_disp.nextSlot();
             uint16_t* px = g_disp.acquireSlot(slot, wait_slot_us);
 
-            // Split dynamically at mesh screen-X centroid -> 50/50 load balance across ALL 360 deg angles!
             const int w0 = std::clamp(split_x - sg.x0, 0, static_cast<int>(sg.w));
             const int w1 = sg.w - w0;
 
@@ -402,7 +348,6 @@ extern "C" void app_main(void) {
         g_last_wait_us = wait_slot_us;
         g_last_render_us = static_cast<uint32_t>(esp_timer_get_time() - t_ren0);
 
-        // Update FPS twice per second.
         ++g_fps_frames;
         if (now_s - g_fps_win_s >= 0.5f) {
             g_fps = static_cast<float>(g_fps_frames) / (now_s - g_fps_win_s);
