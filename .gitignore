@@ -1,0 +1,13 @@
+# ESP-IDF build artifacts
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+
+# Compiled objects & temp renders
+*.o
+*.a
+*.elf
+*.bin
+*.ppm
+.DS_Store
