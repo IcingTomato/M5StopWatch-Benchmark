@@ -23,14 +23,6 @@ constexpr int kMaxBinEntries = 4608;
 constexpr int kMatSize = 32;
 constexpr int kAoLevels = 8;
 
-// Pre-shifted 4x4 Bayer ordered dither matrix (0..15 << 12 -> 0..61440 in 16.16 fixed point!)
-constexpr int32_t kBayer12[16] = {
-     0 << 12,  8 << 12,  2 << 12, 10 << 12,
-    12 << 12,  4 << 12, 14 << 12,  6 << 12,
-     3 << 12, 11 << 12,  1 << 12,  9 << 12,
-    15 << 12,  7 << 12, 13 << 12,  5 << 12,
-};
-
 struct Vec3 { float x, y, z; };
 
 static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -109,86 +101,47 @@ const uint8_t* find_glyph(char c) {
     return kFont5x7[0].col;
 }
 
-void draw_text_centered(uint16_t* dst_be, int bx0, int by0, int bw, int bh,
-                        int screen_y, int scale, const char* txt, uint16_t fg_be, uint16_t bg_be) {
-    if (!txt || !txt[0]) return;
-    const int gh = 7 * scale;
-    if (screen_y + gh + 2 < by0 || screen_y - 2 >= by0 + bh) return;
-    const int len = static_cast<int>(std::strlen(txt));
-    const int tw = len * 6 * scale - scale;
-    const int start_x = (kScreenW - tw) / 2;
-
-    auto put = [&](int sx, int sy, uint16_t col) {
-        const int lx = sx - bx0;
-        const int ly = sy - by0;
-        if (static_cast<unsigned>(lx) < static_cast<unsigned>(bw) &&
-            static_cast<unsigned>(ly) < static_cast<unsigned>(bh)) {
-            dst_be[ly * bw + lx] = col;
-        }
-    };
-
-    for (int pass = 0; pass < 2; ++pass) {
-        const uint16_t col = (pass == 0) ? bg_be : fg_be;
-        for (int ci = 0; ci < len; ++ci) {
-            const uint8_t* cols = find_glyph(txt[ci]);
-            const int gx = start_x + ci * 6 * scale;
-            for (int c = 0; c < 5; ++c) {
-                const uint8_t bits = cols[c];
-                if (!bits) continue;
-                for (int r = 0; r < 7; ++r) {
-                    if (!(bits & (1u << r))) continue;
-                    const int px = gx + c * scale;
-                    const int py = screen_y + r * scale;
-                    if (pass == 0) {
-                        for (int oy = -1; oy <= scale; ++oy)
-                            for (int ox = -1; ox <= scale; ++ox)
-                                put(px + ox, py + oy, col);
-                    } else {
-                        for (int oy = 0; oy < scale; ++oy)
-                            for (int ox = 0; ox < scale; ++ox)
-                                put(px + ox, py + oy, col);
-                    }
-                }
-            }
-        }
-    }
-}
-
 constexpr uint16_t kHeartMask[8] = {
     0b011000110, 0b111101111, 0b111111111, 0b111111111,
     0b011111110, 0b001111100, 0b000111000, 0b000010000,
 };
 
-void draw_heart(uint16_t* dst_be, int bx0, int by0, int bw, int bh, float cx, float cy, float life) {
-    const int s = (life > 0.7f) ? 3 : 2;
-    const int hx = static_cast<int>(cx) - (9 * s) / 2;
-    const int hy = static_cast<int>(cy) - (8 * s) / 2;
-    if (hy + 8 * s < by0 || hy >= by0 + bh) return;
-    const uint16_t pink_be = bswap16(pack565(255, 92, 138));
-    const uint16_t hi_be = bswap16(pack565(255, 200, 218));
-    const uint16_t edge_be = bswap16(pack565(170, 36, 76));
-    for (int r = 0; r < 8; ++r) {
-        const uint16_t row = kHeartMask[r];
-        for (int c = 0; c < 9; ++c) {
-            if (!(row & (1u << (8 - c)))) continue;
-            uint16_t col = pink_be;
-            if ((r == 1 && (c == 2 || c == 6)) || (r == 2 && c == 1)) col = hi_be;
-            else if (r == 7 || r == 0) col = edge_be;
-            for (int sy = 0; sy < s; ++sy) {
-                const int ly = hy + r * s + sy - by0;
-                if (static_cast<unsigned>(ly) >= static_cast<unsigned>(bh)) continue;
-                for (int sx = 0; sx < s; ++sx) {
-                    const int lx = hx + c * s + sx - bx0;
-                    if (static_cast<unsigned>(lx) < static_cast<unsigned>(bw)) dst_be[ly * bw + lx] = col;
-                }
-            }
-        }
+// Ultra-fast 8-pixel 32-bit radial studio vignette span fill [lx_start .. lx_end)
+static inline void IRAM_ATTR fillStudioSpan(uint16_t* row, int x0, int lx_start, int lx_end, int dy2,
+                                            const uint16_t* bg_lut, const uint32_t* bg_lut32) {
+    int lx = lx_start;
+    if (lx >= lx_end) return;
+    int dx_c = (x0 + lx) - (kScreenW / 2);
+    if ((reinterpret_cast<uintptr_t>(row + lx) & 2u) && lx < lx_end) {
+        const int idx = (dx_c * dx_c + dy2) >> 11;
+        row[lx++] = bg_lut[idx < 63 ? idx : 63];
+        ++dx_c;
+    }
+    int dx_mid = dx_c + 4;
+    int r2_acc = dx_mid * dx_mid + dy2;
+    int r2_step = (dx_mid << 4) + 64; // (dx+8)^2 - dx^2 = 16*dx + 64
+    for (; lx + 8 <= lx_end; lx += 8) {
+        const int idx = r2_acc >> 11;
+        const uint32_t c32 = bg_lut32[idx < 63 ? idx : 63];
+        uint32_t* p32 = reinterpret_cast<uint32_t*>(row + lx);
+        p32[0] = c32;
+        p32[1] = c32;
+        p32[2] = c32;
+        p32[3] = c32;
+        r2_acc += r2_step;
+        r2_step += 128;
+    }
+    dx_c = (x0 + lx) - (kScreenW / 2);
+    for (; lx < lx_end; ++lx, ++dx_c) {
+        const int idx = (dx_c * dx_c + dy2) >> 11;
+        row[lx] = bg_lut[idx < 63 ? idx : 63];
     }
 }
 
 } // namespace
 
 int ClayEngine::vertCount() const { return dog_mesh::kVertCount; }
+int ClayEngine::triCount() const { return dog_mesh::kTriCount; }
 
 bool ClayEngine::init() {
     auto alloc_int = [](size_t bytes) -> void* {
@@ -206,12 +159,17 @@ bool ClayEngine::init() {
     mat_pupil_  = static_cast<uint16_t*>(alloc_int(mc1_bytes));
 
     for (int i = 0; i < 2; ++i) {
-        zbuf_[i] = static_cast<uint16_t*>(alloc_int(kScreenW * 17 * sizeof(uint16_t)));
+        // Dynamic L/R split in [196..272]: max half width = 272 px x 34 px (18.5 KB!)
+        zbuf_[i] = static_cast<uint16_t*>(alloc_int(272 * kStripH * sizeof(uint16_t)));
+        const int half_cap = (dog_mesh::kTriCount / 2) + 64;
+        cull_[i].tri = static_cast<uint16_t*>(alloc_int(half_cap * sizeof(uint16_t)));
+        cull_[i].s0  = static_cast<uint8_t*>(alloc_int(half_cap));
+        cull_[i].s1  = static_cast<uint8_t*>(alloc_int(half_cap));
     }
     sverts_ = static_cast<ScreenVert*>(alloc_int(dog_mesh::kVertCount * sizeof(ScreenVert)));
     bin_tri_ = static_cast<uint16_t*>(alloc_int(kMaxBinEntries * sizeof(uint16_t)));
 
-    // Keep BOTH mesh vertices (20.8 KB) AND triangle indices (18.0 KB) 100% resident in Internal SRAM!
+    // Keep BOTH mesh vertices AND triangle indices 100% resident in Internal SRAM!
     const size_t v_bytes = sizeof(dog_mesh::kVerts);
     const size_t t_bytes = sizeof(dog_mesh::kTris);
     sram_tris_  = heap_caps_aligned_alloc(16, t_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -220,7 +178,8 @@ bool ClayEngine::init() {
     if (sram_verts_) std::memcpy(sram_verts_, dog_mesh::kVerts, v_bytes);
 
     if (!mat_yellow_ || !mat_cream_ || !mat_nose_ || !mat_eye_ || !mat_pupil_ ||
-        !zbuf_[0] || !zbuf_[1] || !sverts_ || !bin_tri_) {
+        !zbuf_[0] || !zbuf_[1] || !sverts_ || !bin_tri_ ||
+        !cull_[0].tri || !cull_[1].tri) {
         ESP_LOGE(kTag, "Memory allocation failed");
         return false;
     }
@@ -228,13 +187,11 @@ bool ClayEngine::init() {
     for (int i = 0; i < kNumStrips; ++i) {
         const int y0 = i * kStripH;
         const int h = std::min(kStripH, kScreenH - y0);
-        const int h0 = h / 2;
-        for (int y = y0; y < y0 + h0 && y < kScreenH; ++y) y_to_sub_[y] = static_cast<uint8_t>(i * 2);
-        for (int y = y0 + h0; y < y0 + h && y < kScreenH; ++y) y_to_sub_[y] = static_cast<uint8_t>(i * 2 + 1);
+        for (int y = y0; y < y0 + h && y < kScreenH; ++y) y_to_sub_[y] = static_cast<uint8_t>(i);
     }
 
     buildMatcaps();
-    ESP_LOGI(kTag, "TurboV2 ClayEngine ready: %d verts, %d tris, sram_mesh=%d/%d, free_int=%u KB",
+    ESP_LOGI(kTag, "TurboV4-ULTRA ClayEngine ready: %d verts, %d tris, L/R-sym tiles, sram=%d/%d, free_int=%u KB",
              dog_mesh::kVertCount, dog_mesh::kTriCount,
              sram_verts_ ? 1 : 0, sram_tris_ ? 1 : 0,
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
@@ -253,7 +210,6 @@ void ClayEngine::buildMatcaps() {
         studio_bg_be_[i] = c;
         studio_bg_be32_[i] = static_cast<uint32_t>(c) | (static_cast<uint32_t>(c) << 16);
 
-        // Pre-baked soft floor shadow LUT (64 levels: 0=no shadow .. 63=max shadow!)
         const float k = static_cast<float>(i) * (1.0f / 63.0f);
         const float sh = k * k * 0.24f;
         const int sr = static_cast<int>(246.0f * (1.0f - sh * 0.78f));
@@ -460,23 +416,38 @@ void IRAM_ATTR ClayEngine::transformVertsRange(int start_idx, int end_idx) {
     }
 }
 
-void IRAM_ATTR ClayEngine::binTriangles(RenderStats& out_stats) {
-    std::memset(bin_count_, 0, sizeof(bin_count_));
-    for (int s = 0; s < kNumSubStrips; ++s) {
-        sub_min_x_[s] = kScreenW;
-        sub_max_x_[s] = -1;
+void IRAM_ATTR ClayEngine::computeDynamicSplitX() {
+    // Subsample every 4th vertex (~300 adds, <3 us!) to track the exact screen-X centroid across 360 deg spin!
+    const ScreenVert* const sv = sverts_;
+    float sum_x = 0.0f;
+    int cnt = 0;
+    for (int i = 0; i < dog_mesh::kVertCount; i += 4) {
+        sum_x += sv[i].sx;
+        ++cnt;
     }
-    static uint16_t vis_tri[dog_mesh::kTriCount];
-    static uint8_t vis_s0[dog_mesh::kTriCount];
-    static uint8_t vis_s1[dog_mesh::kTriCount];
-    int n_vis = 0;
+    const int cx = (cnt > 0) ? static_cast<int>(sum_x / static_cast<float>(cnt) + 0.5f) : (kScreenW / 2);
+    split_x_ = clampi(cx, 196, 272) & ~1;
+}
 
+void IRAM_ATTR ClayEngine::cullTrianglesRange(int worker_id, int start_tri, int end_tri) {
+    CullBuf& cb = cull_[worker_id & 1];
+    std::memset(cb.cnt, 0, sizeof(cb.cnt));
+    for (int s = 0; s < kNumSubStrips; ++s) {
+        cb.min_x[s] = kScreenW;
+        cb.max_x[s] = -1;
+    }
+
+    const int sx_mid = split_x_;
     const ScreenVert* const sv = sverts_;
     const dog_mesh::TriIdx* const kt = sram_tris_
         ? static_cast<const dog_mesh::TriIdx*>(sram_tris_) : dog_mesh::kTris;
     const uint8_t* const y2s = y_to_sub_;
+    uint16_t* const out_tri = cb.tri;
+    uint8_t* const out_s0 = cb.s0;
+    uint8_t* const out_s1 = cb.s1;
+    int n_vis = 0;
 
-    for (int ti = 0; ti < dog_mesh::kTriCount; ++ti) {
+    for (int ti = start_tri; ti < end_tri; ++ti) {
         const dog_mesh::TriIdx t = kt[ti];
         const ScreenVert& v0 = sv[t.a];
         const ScreenVert& v1 = sv[t.b];
@@ -501,55 +472,210 @@ void IRAM_ATTR ClayEngine::binTriangles(RenderStats& out_stats) {
         const int16_t min_x = static_cast<int16_t>(clampi(static_cast<int>(fmin_x) - 1, 0, kScreenW - 1));
         const int16_t max_x = static_cast<int16_t>(clampi(static_cast<int>(fmax_x) + 1, 0, kScreenW - 1));
 
-        const uint8_t s0 = y2s[min_y];
-        const uint8_t s1 = y2s[max_y];
-        vis_tri[n_vis] = static_cast<uint16_t>(ti);
-        vis_s0[n_vis] = s0;
-        vis_s1[n_vis] = s1;
+        // Tile layout: 14 strips x 2 dynamic L/R halves at split_x_ -> 50/50 load balance at EVERY 360 deg angle!
+        const uint8_t strip0 = y2s[min_y];
+        const uint8_t strip1 = y2s[max_y];
+        const uint8_t lr_mask = static_cast<uint8_t>((min_x < sx_mid ? 1u : 0u) |
+                                                     (max_x >= sx_mid ? 2u : 0u));
+        out_tri[n_vis] = static_cast<uint16_t>(ti);
+        out_s0[n_vis] = static_cast<uint8_t>((strip0 << 2) | lr_mask);
+        out_s1[n_vis] = strip1;
         ++n_vis;
-        for (int s = s0; s <= s1; ++s) {
-            ++bin_count_[s];
-            if (min_x < sub_min_x_[s]) sub_min_x_[s] = min_x;
-            if (max_x > sub_max_x_[s]) sub_max_x_[s] = max_x;
+        if (lr_mask & 1u) {
+            const int16_t r_lim = std::min<int16_t>(max_x, static_cast<int16_t>(sx_mid - 1));
+            for (int s = strip0; s <= strip1; ++s) {
+                const int tid = s * 2;
+                ++cb.cnt[tid];
+                if (min_x < cb.min_x[tid]) cb.min_x[tid] = min_x;
+                if (r_lim > cb.max_x[tid]) cb.max_x[tid] = r_lim;
+            }
+        }
+        if (lr_mask & 2u) {
+            const int16_t l_lim = std::max<int16_t>(min_x, static_cast<int16_t>(sx_mid));
+            for (int s = strip0; s <= strip1; ++s) {
+                const int tid = s * 2 + 1;
+                ++cb.cnt[tid];
+                if (l_lim < cb.min_x[tid]) cb.min_x[tid] = l_lim;
+                if (max_x > cb.max_x[tid]) cb.max_x[tid] = max_x;
+            }
         }
     }
+    cb.n_vis = n_vis;
+}
 
+void IRAM_ATTR ClayEngine::finishBinning(RenderStats& out_stats) {
     int total = 0;
+    int write_pos[kNumSubStrips];
     for (int s = 0; s < kNumSubStrips; ++s) {
         bin_offset_[s] = total;
-        total += bin_count_[s];
+        write_pos[s] = total;
+        total += cull_[0].cnt[s] + cull_[1].cnt[s];
+        sub_min_x_[s] = std::min(cull_[0].min_x[s], cull_[1].min_x[s]);
+        sub_max_x_[s] = std::max(cull_[0].max_x[s], cull_[1].max_x[s]);
     }
     bin_offset_[kNumSubStrips] = total;
 
-    int write_pos[kNumSubStrips];
-    for (int s = 0; s < kNumSubStrips; ++s) write_pos[s] = bin_offset_[s];
-
-    for (int i = 0; i < n_vis; ++i) {
-        const uint16_t ti = vis_tri[i];
-        const int s0 = vis_s0[i], s1 = vis_s1[i];
-        for (int s = s0; s <= s1; ++s) {
-            if (write_pos[s] < kMaxBinEntries) bin_tri_[write_pos[s]++] = ti;
+    uint16_t* const bt = bin_tri_;
+    for (int w = 0; w < 2; ++w) {
+        const CullBuf& cb = cull_[w];
+        for (int i = 0; i < cb.n_vis; ++i) {
+            const uint16_t ti = cb.tri[i];
+            const int strip0 = cb.s0[i] >> 2;
+            const int lr_mask = cb.s0[i] & 3;
+            const int strip1 = cb.s1[i];
+            if (lr_mask & 1) {
+                for (int s = strip0; s <= strip1; ++s) {
+                    const int tid = s * 2;
+                    if (write_pos[tid] < kMaxBinEntries) bt[write_pos[tid]++] = ti;
+                }
+            }
+            if (lr_mask & 2) {
+                for (int s = strip0; s <= strip1; ++s) {
+                    const int tid = s * 2 + 1;
+                    if (write_pos[tid] < kMaxBinEntries) bt[write_pos[tid]++] = ti;
+                }
+            }
         }
     }
 
-    out_stats.visible_tris = n_vis;
+    out_stats.visible_tris = cull_[0].n_vis + cull_[1].n_vis;
     out_stats.binned_entries = total;
     out_stats.prep_us = static_cast<uint32_t>(esp_timer_get_time() - xf_.t_start_us);
 }
 
-void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0, int y0, int w, int h,
-                                          uint16_t* dst_be, const FrameOverlay& ov,
+// True IRAM_ATTR static inline span-half rasterizer (NO C++ lambda -> ZERO Flash calls, ZERO capture spills!)
+static inline void IRAM_ATTR rasterSpanHalf(
+    int ys, int ye, int x0, int y0, int x1_lim, int w, int dst_stride, int ref_x,
+    float xL_start, float dxL, float xR_start, float dxR,
+    float va_sx, float va_sy, float va_z, float va_u, float va_v,
+    float dz_dx_f, float dz_dy_f, float du_dx_f, float du_dy_f, float dv_dx_f, float dv_dy_f,
+    int32_t dz_dx, int32_t dz_dy, int32_t du_dx, int32_t du_dy, int32_t dv_dx, int32_t dv_dy,
+    bool interp_ao, bool dither_on, float ao_a, float dao_dx_f, float dao_dy_f, int32_t dao_dx, int32_t dao_dy,
+    const uint16_t* mc, uint16_t* zb, uint16_t* dst_be)
+{
+    int32_t xLf = static_cast<int32_t>(xL_start * 65536.0f);
+    int32_t xRf = static_cast<int32_t>(xR_start * 65536.0f);
+    const int32_t dxLf = static_cast<int32_t>(dxL * 65536.0f);
+    const int32_t dxRf = static_cast<int32_t>(dxR * 65536.0f);
+
+    const float rx_rel = (static_cast<float>(ref_x) + 0.5f) - va_sx;
+    const float ry_rel = (static_cast<float>(ys) + 0.5f) - va_sy;
+    int32_t z_row = static_cast<int32_t>((va_z + dz_dx_f * rx_rel + dz_dy_f * ry_rel) * 16384.0f);
+    int32_t u_row = static_cast<int32_t>((va_u + du_dx_f * rx_rel + du_dy_f * ry_rel) * 65536.0f);
+    int32_t v_row = static_cast<int32_t>((va_v + dv_dx_f * rx_rel + dv_dy_f * ry_rel) * 65536.0f);
+
+    if (!interp_ao) {
+        if (!dither_on) {
+            for (int y = ys; y <= ye; ++y) {
+                int sx0 = (xLf + 0x7FFF) >> 16;
+                int sx1 = ((xRf + 0x7FFF) >> 16) - 1;
+                xLf += dxLf; xRf += dxRf;
+                if (sx0 < x0) sx0 = x0;
+                if (sx1 > x1_lim) sx1 = x1_lim;
+                if (sx0 <= sx1) {
+                    const int dx = sx0 - ref_x;
+                    int32_t zf = z_row + dx * dz_dx;
+                    int32_t uf = u_row + dx * du_dx;
+                    int32_t vf = v_row + dx * dv_dx;
+                    const int ly = y - y0;
+                    const int lx0 = sx0 - x0;
+                    uint16_t* zp = zb + ly * w + lx0;
+                    uint16_t* cp = dst_be + ly * dst_stride + lx0;
+                    for (int n = sx1 - sx0 + 1; n > 0; --n, ++zp, ++cp) {
+                        const uint16_t z = static_cast<uint16_t>(zf >> 14);
+                        if (z < *zp) {
+                            *zp = z;
+                            const int u = clampi(uf >> 16, 0, kMatSize - 1);
+                            const int v = clampi(vf >> 16, 0, kMatSize - 1);
+                            *cp = mc[(v << 5) | u];
+                        }
+                        zf += dz_dx; uf += du_dx; vf += dv_dx;
+                    }
+                }
+                z_row += dz_dy; u_row += du_dy; v_row += dv_dy;
+            }
+        } else {
+            for (int y = ys; y <= ye; ++y) {
+                int sx0 = (xLf + 0x7FFF) >> 16;
+                int sx1 = ((xRf + 0x7FFF) >> 16) - 1;
+                xLf += dxLf; xRf += dxRf;
+                if (sx0 < x0) sx0 = x0;
+                if (sx1 > x1_lim) sx1 = x1_lim;
+                if (sx0 <= sx1) {
+                    const int dx = sx0 - ref_x;
+                    int32_t zf = z_row + dx * dz_dx;
+                    int32_t uf = u_row + dx * du_dx;
+                    int32_t vf = v_row + dx * dv_dx;
+                    const int ly = y - y0;
+                    const int lx0 = sx0 - x0;
+                    uint16_t* zp = zb + ly * w + lx0;
+                    uint16_t* cp = dst_be + ly * dst_stride + lx0;
+                    int32_t d = ((sx0 ^ y) & 1) ? 0x8000 : 0;
+                    for (int n = sx1 - sx0 + 1; n > 0; --n, ++zp, ++cp) {
+                        const uint16_t z = static_cast<uint16_t>(zf >> 14);
+                        if (z < *zp) {
+                            *zp = z;
+                            const int u = clampi((uf + d) >> 16, 0, kMatSize - 1);
+                            const int v = clampi((vf + d) >> 16, 0, kMatSize - 1);
+                            *cp = mc[(v << 5) | u];
+                        }
+                        d ^= 0x8000;
+                        zf += dz_dx; uf += du_dx; vf += dv_dx;
+                    }
+                }
+                z_row += dz_dy; u_row += du_dy; v_row += dv_dy;
+            }
+        }
+    } else {
+        int32_t a_row = static_cast<int32_t>((ao_a + dao_dx_f * rx_rel + dao_dy_f * ry_rel) * 65536.0f);
+        for (int y = ys; y <= ye; ++y) {
+            int sx0 = (xLf + 0x7FFF) >> 16;
+            int sx1 = ((xRf + 0x7FFF) >> 16) - 1;
+            xLf += dxLf; xRf += dxRf;
+            if (sx0 < x0) sx0 = x0;
+            if (sx1 > x1_lim) sx1 = x1_lim;
+            if (sx0 <= sx1) {
+                const int dx = sx0 - ref_x;
+                int32_t zf  = z_row + dx * dz_dx;
+                int32_t uf  = u_row + dx * du_dx;
+                int32_t vf  = v_row + dx * dv_dx;
+                int32_t aof = a_row + dx * dao_dx;
+                const int ly = y - y0;
+                const int lx0 = sx0 - x0;
+                uint16_t* zp = zb + ly * w + lx0;
+                uint16_t* cp = dst_be + ly * dst_stride + lx0;
+                int32_t d = ((sx0 ^ y) & 1) ? 0x8000 : 0;
+                for (int n = sx1 - sx0 + 1; n > 0; --n, ++zp, ++cp) {
+                    const uint16_t z = static_cast<uint16_t>(zf >> 14);
+                    if (z < *zp) {
+                        *zp = z;
+                        const int a = clampi((aof + d) >> 16, 0, kAoLevels - 1);
+                        const int u = clampi((uf  + d) >> 16, 0, kMatSize - 1);
+                        const int v = clampi((vf  + d) >> 16, 0, kMatSize - 1);
+                        *cp = mc[(a << 10) | (v << 5) | u];
+                    }
+                    d ^= 0x8000;
+                    zf += dz_dx; uf += du_dx; vf += dv_dx; aof += dao_dx;
+                }
+            }
+            z_row += dz_dy; u_row += du_dy; v_row += dv_dy; a_row += dao_dy;
+        }
+    }
+}
+
+void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int y0, int w, int h,
+                                          int dst_stride, uint16_t* dst_be, const FrameOverlay& ov,
                                           uint32_t* out_bg_us, uint32_t* out_tri_us) const {
     if (w <= 0 || h <= 0) return;
     const int64_t t_bg0 = esp_timer_get_time();
     uint16_t* const zb = zbuf_[core_id & 1];
 
-    // 1. Clipped Z-buffer clear (skip empty strips & empty left/right margins!) + 4-pixel uint32_t backdrop fill!
-    const int b_start = bin_offset_[sub_strip_idx];
-    const int b_end = std::min(bin_offset_[sub_strip_idx + 1], kMaxBinEntries);
+    // 1. Clipped Z-buffer clear + 8-pixel 32-bit burst backdrop fill with pre-clipped shadow span!
+    const int b_start = bin_offset_[tile_idx];
+    const int b_end = std::min(bin_offset_[tile_idx + 1], kMaxBinEntries);
     if (b_start < b_end) {
-        const int z_lx0 = clampi(static_cast<int>(sub_min_x_[sub_strip_idx]) - x0, 0, w - 1);
-        const int z_lx1 = clampi(static_cast<int>(sub_max_x_[sub_strip_idx]) - x0, 0, w - 1);
+        const int z_lx0 = clampi(static_cast<int>(sub_min_x_[tile_idx]) - x0, 0, w - 1);
+        const int z_lx1 = clampi(static_cast<int>(sub_max_x_[tile_idx]) - x0, 0, w - 1);
         if (z_lx0 <= z_lx1) {
             const size_t span_bytes = static_cast<size_t>(z_lx1 - z_lx0 + 1) * sizeof(uint16_t);
             for (int ly = 0; ly < h; ++ly) {
@@ -574,13 +700,19 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
         const int dy_s = sy - scy;
         const int sy_term = dy_s * dy_s * inv_ry2;
         const bool maybe_shadow = (sy_term < (1 << 20));
-        uint16_t* const row = dst_be + ly * w;
+        uint16_t* const row = dst_be + ly * dst_stride;
 
         if (cur_bg_ == Backdrop::OledSpotlight) {
             if (!maybe_shadow) {
                 std::memset(row, 0, static_cast<size_t>(w) * sizeof(uint16_t));
             } else {
-                for (int lx = 0; lx < w; ++lx) {
+                const float rem = 1.0f - static_cast<float>(sy_term) * (1.0f / 1048576.0f);
+                const int hw = static_cast<int>(std::sqrt(std::max(0.0f, rem)) * shadow_rx_) + 1;
+                const int s0 = clampi((scx - hw) - x0, 0, w);
+                const int s1 = clampi((scx + hw) - x0, 0, w);
+                if (s0 > 0) std::memset(row, 0, static_cast<size_t>(s0) * sizeof(uint16_t));
+                if (s1 < w) std::memset(row + s1, 0, static_cast<size_t>(w - s1) * sizeof(uint16_t));
+                for (int lx = s0; lx < s1; ++lx) {
                     const int dx_s = (x0 + lx) - scx;
                     const int d2 = (dx_s * dx_s * inv_rx2 + sy_term) >> 12;
                     if (d2 >= 256) {
@@ -594,45 +726,25 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
             }
         } else if (cur_bg_ == Backdrop::StudioBright) {
             if (!maybe_shadow) {
-                // 4-pixel-per-step 32-bit radial vignette fill (4x faster, identical visual gradient!)
-                int dx_c = x0 - (kScreenW / 2) + 2;
-                int r2_acc = dx_c * dx_c + dy2;
-                int r2_step = (dx_c << 3) + 16;
-                int lx = 0;
-                if ((reinterpret_cast<uintptr_t>(row) & 2u) && lx < w) {
-                    const int idx = r2_acc >> 11;
-                    row[lx++] = bg_lut[idx < 63 ? idx : 63];
-                }
-                for (; lx + 4 <= w; lx += 4) {
-                    const int idx = r2_acc >> 11;
-                    const uint32_t c32 = bg_lut32[idx < 63 ? idx : 63];
-                    uint32_t* p32 = reinterpret_cast<uint32_t*>(row + lx);
-                    p32[0] = c32;
-                    p32[1] = c32;
-                    r2_acc += r2_step;
-                    r2_step += 32;
-                }
-                for (; lx < w; ++lx) {
-                    const int idx = r2_acc >> 11;
-                    row[lx] = bg_lut[idx < 63 ? idx : 63];
-                }
+                fillStudioSpan(row, x0, 0, w, dy2, bg_lut, bg_lut32);
             } else {
-                // Zero-pack565 LUT-driven studio shadow row!
-                int dx_c = x0 - (kScreenW / 2);
-                int r2_acc = dx_c * dx_c + dy2;
-                int r2_step = (dx_c << 1) + 1;
-                int sx = x0;
-                for (int lx = 0; lx < w; ++lx, ++sx) {
-                    const int dx_s = sx - scx;
+                // Only compute shadow inside exact ellipse horizontal span; burst-fill left & right flanks!
+                const float rem = 1.0f - static_cast<float>(sy_term) * (1.0f / 1048576.0f);
+                const int hw = static_cast<int>(std::sqrt(std::max(0.0f, rem)) * shadow_rx_) + 1;
+                const int s0 = clampi((scx - hw) - x0, 0, w);
+                const int s1 = clampi((scx + hw) - x0, 0, w);
+                fillStudioSpan(row, x0, 0, s0, dy2, bg_lut, bg_lut32);
+                fillStudioSpan(row, x0, s1, w, dy2, bg_lut, bg_lut32);
+                for (int lx = s0; lx < s1; ++lx) {
+                    const int dx_s = (x0 + lx) - scx;
                     const int d2 = (dx_s * dx_s * inv_rx2 + sy_term) >> 12;
                     if (d2 >= 256) {
-                        const int idx = r2_acc >> 11;
+                        const int dx_c = (x0 + lx) - (kScreenW / 2);
+                        const int idx = (dx_c * dx_c + dy2) >> 11;
                         row[lx] = bg_lut[idx < 63 ? idx : 63];
                     } else {
                         row[lx] = sh_lut[(255 - d2) >> 2];
                     }
-                    r2_acc += r2_step;
-                    r2_step += 2;
                 }
             }
         } else {
@@ -648,8 +760,8 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
                 const int bg = 214 - std::min(28, fy);
                 const int bb = 164 - std::min(30, fy);
                 const uint16_t flat = bswap16(pack565(br, bg, bb));
+                const uint32_t flat32 = static_cast<uint32_t>(flat) | (static_cast<uint32_t>(flat) << 16);
                 if (!maybe_shadow) {
-                    const uint32_t flat32 = static_cast<uint32_t>(flat) | (static_cast<uint32_t>(flat) << 16);
                     int lx = 0;
                     if ((reinterpret_cast<uintptr_t>(row) & 2u) && lx < w) row[lx++] = flat;
                     for (; lx + 2 <= w; lx += 2) *reinterpret_cast<uint32_t*>(row + lx) = flat32;
@@ -676,7 +788,7 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
     const int64_t t_tri0 = esp_timer_get_time();
     if (out_bg_us) *out_bg_us += static_cast<uint32_t>(t_tri0 - t_bg0);
 
-    // 2. Integer-Stepped Scanline-Span Rasterizer + Constant-AO Fast Path!
+    // 2. Integer-Stepped Scanline-Span Rasterizer + 1-Cycle Register XOR Dither!
     const int x1_lim = x0 + w - 1;
     const int y1_lim = y0 + h - 1;
 
@@ -695,7 +807,6 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
         const ScreenVert& vb = sv[tri.b];
         const ScreenVert& vc = sv[tri.c];
 
-        // Sort pointers by ascending screen Y: p0->sy <= p1->sy <= p2->sy
         const ScreenVert* p0 = &va;
         const ScreenVert* p1 = &vb;
         const ScreenVert* p2 = &vc;
@@ -749,14 +860,14 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
                              (mat == 1) ? mc_nos :
                              (mat == 2) ? mc_eye : mc_pup;
 
-        // Constant-AO fast path: ~75% of body/belly triangles have uniform AO -> skip per-pixel AO completely!
+        // 85%+ of body/belly triangles use single AO slice (zero per-pixel AO interpolation!)
         bool interp_ao = false;
         float dao_dx_f = 0.0f, dao_dy_f = 0.0f, ao_a = 0.0f;
         int32_t dao_dx = 0, dao_dy = 0;
         if (mat == 0 || mat == 4) {
             const uint8_t mn_ao = std::min({va.ao, vb.ao, vc.ao});
             const uint8_t mx_ao = std::max({va.ao, vb.ao, vc.ao});
-            if (mx_ao - mn_ao <= 24) {
+            if (mx_ao - mn_ao <= 34) {
                 const int al = clampi(((static_cast<int>(va.ao) + vb.ao + vc.ao) * 7 + 382) / (3 * 255), 0, kAoLevels - 1);
                 mc += (al << 10);
             } else {
@@ -781,96 +892,7 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
         const int y_bot_e = std::min(y1_lim, fast_ceil_m05(p2->sy) - 1);
         const int ref_x = std::max(x0, static_cast<int>(min_xf));
 
-        // 100% integer-stepped scanline loop (ZERO floats inside the scanline loop!)
-        auto rasterHalf = [&](int ys, int ye, float xL_start, float dxL, float xR_start, float dxR) {
-            if (ys > ye) return;
-            int32_t xLf = static_cast<int32_t>(xL_start * 65536.0f);
-            int32_t xRf = static_cast<int32_t>(xR_start * 65536.0f);
-            const int32_t dxLf = static_cast<int32_t>(dxL * 65536.0f);
-            const int32_t dxRf = static_cast<int32_t>(dxR * 65536.0f);
-
-            const float rx_rel = (static_cast<float>(ref_x) + 0.5f) - va.sx;
-            const float ry_rel = (static_cast<float>(ys) + 0.5f) - va.sy;
-            int32_t z_row = static_cast<int32_t>((static_cast<float>(va.z16) + dz_dx_f * rx_rel + dz_dy_f * ry_rel) * 16384.0f);
-            int32_t u_row = static_cast<int32_t>((static_cast<float>(va.mu)  + du_dx_f * rx_rel + du_dy_f * ry_rel) * 65536.0f);
-            int32_t v_row = static_cast<int32_t>((static_cast<float>(va.mv)  + dv_dx_f * rx_rel + dv_dy_f * ry_rel) * 65536.0f);
-
-            if (!interp_ao) {
-                for (int y = ys; y <= ye; ++y) {
-                    int sx0 = (xLf + 0x7FFF) >> 16;
-                    int sx1 = ((xRf + 0x7FFF) >> 16) - 1;
-                    xLf += dxLf;
-                    xRf += dxRf;
-                    if (sx0 < x0) sx0 = x0;
-                    if (sx1 > x1_lim) sx1 = x1_lim;
-
-                    if (sx0 <= sx1) {
-                        const int dx = sx0 - ref_x;
-                        int32_t zf = z_row + dx * dz_dx;
-                        int32_t uf = u_row + dx * du_dx;
-                        int32_t vf = v_row + dx * dv_dx;
-                        const int ly = y - y0;
-                        const int lx0 = sx0 - x0;
-                        const int lx1 = sx1 - x0;
-                        uint16_t* zp = zb + ly * w + lx0;
-                        uint16_t* cp = dst_be + ly * w + lx0;
-                        const int32_t* const brow = &kBayer12[(y & 3) << 2];
-                        int bx = sx0;
-                        for (int n = lx1 - lx0 + 1; n > 0; --n, ++zp, ++cp, ++bx) {
-                            const uint16_t z = static_cast<uint16_t>(zf >> 14);
-                            if (z < *zp) {
-                                *zp = z;
-                                const int32_t d = brow[bx & 3];
-                                const int u = clampi((uf + d) >> 16, 0, kMatSize - 1);
-                                const int v = clampi((vf + d) >> 16, 0, kMatSize - 1);
-                                *cp = mc[(v << 5) | u];
-                            }
-                            zf += dz_dx; uf += du_dx; vf += dv_dx;
-                        }
-                    }
-                    z_row += dz_dy; u_row += du_dy; v_row += dv_dy;
-                }
-            } else {
-                int32_t a_row = static_cast<int32_t>((ao_a + dao_dx_f * rx_rel + dao_dy_f * ry_rel) * 65536.0f);
-                for (int y = ys; y <= ye; ++y) {
-                    int sx0 = (xLf + 0x7FFF) >> 16;
-                    int sx1 = ((xRf + 0x7FFF) >> 16) - 1;
-                    xLf += dxLf;
-                    xRf += dxRf;
-                    if (sx0 < x0) sx0 = x0;
-                    if (sx1 > x1_lim) sx1 = x1_lim;
-
-                    if (sx0 <= sx1) {
-                        const int dx = sx0 - ref_x;
-                        int32_t zf  = z_row + dx * dz_dx;
-                        int32_t uf  = u_row + dx * du_dx;
-                        int32_t vf  = v_row + dx * dv_dx;
-                        int32_t aof = a_row + dx * dao_dx;
-                        const int ly = y - y0;
-                        const int lx0 = sx0 - x0;
-                        const int lx1 = sx1 - x0;
-                        uint16_t* zp = zb + ly * w + lx0;
-                        uint16_t* cp = dst_be + ly * w + lx0;
-                        const int32_t* const brow = &kBayer12[(y & 3) << 2];
-                        int bx = sx0;
-                        for (int n = lx1 - lx0 + 1; n > 0; --n, ++zp, ++cp, ++bx) {
-                            const uint16_t z = static_cast<uint16_t>(zf >> 14);
-                            if (z < *zp) {
-                                *zp = z;
-                                const int32_t d = brow[bx & 3];
-                                const int a = clampi((aof + d) >> 16, 0, kAoLevels - 1);
-                                const int u = clampi((uf  + d) >> 16, 0, kMatSize - 1);
-                                const int v = clampi((vf  + d) >> 16, 0, kMatSize - 1);
-                                *cp = mc[(a << 10) | (v << 5) | u];
-                            }
-                            zf += dz_dx; uf += du_dx; vf += dv_dx; aof += dao_dx;
-                        }
-                    }
-                    z_row += dz_dy; u_row += du_dy; v_row += dv_dy; a_row += dao_dy;
-                }
-            }
-        };
-
+        const bool dither_on = (mat == 0 || mat == 4);
         const int y_top_e = std::min(y1_lim, y_mid_i - 1);
         const float dy01 = p1->sy - p0->sy;
         if (y_top_s <= y_top_e && dy01 > 1e-5f) {
@@ -878,8 +900,14 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
             const float dy_s = (static_cast<float>(y_top_s) + 0.5f) - p0->sy;
             const float xA = p0->sx + dy_s * dx02;
             const float xB = p0->sx + dy_s * dx01;
-            if (long_is_left) rasterHalf(y_top_s, y_top_e, xA, dx02, xB, dx01);
-            else              rasterHalf(y_top_s, y_top_e, xB, dx01, xA, dx02);
+            rasterSpanHalf(y_top_s, y_top_e, x0, y0, x1_lim, w, dst_stride, ref_x,
+                           long_is_left ? xA : xB, long_is_left ? dx02 : dx01,
+                           long_is_left ? xB : xA, long_is_left ? dx01 : dx02,
+                           va.sx, va.sy, static_cast<float>(va.z16), static_cast<float>(va.mu), static_cast<float>(va.mv),
+                           dz_dx_f, dz_dy_f, du_dx_f, du_dy_f, dv_dx_f, dv_dy_f,
+                           dz_dx, dz_dy, du_dx, du_dy, dv_dx, dv_dy,
+                           interp_ao, dither_on, ao_a, dao_dx_f, dao_dy_f, dao_dx, dao_dy,
+                           mc, zb, dst_be);
         }
 
         const int y_bot_s = std::max(y0, y_mid_i);
@@ -889,17 +917,48 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
             const float y_c = static_cast<float>(y_bot_s) + 0.5f;
             const float xA = p0->sx + (y_c - p0->sy) * dx02;
             const float xB = p1->sx + (y_c - p1->sy) * dx12;
-            if (long_is_left) rasterHalf(y_bot_s, y_bot_e, xA, dx02, xB, dx12);
-            else              rasterHalf(y_bot_s, y_bot_e, xB, dx12, xA, dx02);
+            rasterSpanHalf(y_bot_s, y_bot_e, x0, y0, x1_lim, w, dst_stride, ref_x,
+                           long_is_left ? xA : xB, long_is_left ? dx02 : dx12,
+                           long_is_left ? xB : xA, long_is_left ? dx12 : dx02,
+                           va.sx, va.sy, static_cast<float>(va.z16), static_cast<float>(va.mu), static_cast<float>(va.mv),
+                           dz_dx_f, dz_dy_f, du_dx_f, du_dy_f, dv_dx_f, dv_dy_f,
+                           dz_dx, dz_dy, du_dx, du_dy, dv_dx, dv_dy,
+                           interp_ao, dither_on, ao_a, dao_dx_f, dao_dy_f, dao_dx, dao_dy,
+                           mc, zb, dst_be);
         }
     }
 
     if (out_tri_us) *out_tri_us += static_cast<uint32_t>(esp_timer_get_time() - t_tri0);
 
+    // Note: pass dst_stride to overlay helpers so L/R halves write to exact strip stride!
     if (ov.hearts && ov.heart_count > 0) {
         for (int i = 0; i < ov.heart_count; ++i) {
             if (ov.hearts[i].life > 0.0f) {
-                draw_heart(dst_be, x0, y0, w, h, ov.hearts[i].x, ov.hearts[i].y, ov.hearts[i].life);
+                const float hx = ov.hearts[i].x, hy = ov.hearts[i].y, life = ov.hearts[i].life;
+                const int s = (life > 0.7f) ? 3 : 2;
+                const int x_st = static_cast<int>(hx) - (9 * s) / 2;
+                const int y_st = static_cast<int>(hy) - (8 * s) / 2;
+                if (y_st + 8 * s < y0 || y_st >= y0 + h) continue;
+                const uint16_t pink_be = bswap16(pack565(255, 92, 138));
+                const uint16_t hi_be = bswap16(pack565(255, 200, 218));
+                const uint16_t edge_be = bswap16(pack565(170, 36, 76));
+                for (int r = 0; r < 8; ++r) {
+                    const uint16_t rowm = kHeartMask[r];
+                    for (int c = 0; c < 9; ++c) {
+                        if (!(rowm & (1u << (8 - c)))) continue;
+                        uint16_t col = pink_be;
+                        if ((r == 1 && (c == 2 || c == 6)) || (r == 2 && c == 1)) col = hi_be;
+                        else if (r == 7 || r == 0) col = edge_be;
+                        for (int sy = 0; sy < s; ++sy) {
+                            const int ly = y_st + r * s + sy - y0;
+                            if (static_cast<unsigned>(ly) >= static_cast<unsigned>(h)) continue;
+                            for (int sx = 0; sx < s; ++sx) {
+                                const int lx = x_st + c * s + sx - x0;
+                                if (static_cast<unsigned>(lx) < static_cast<unsigned>(w)) dst_be[ly * dst_stride + lx] = col;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -907,12 +966,41 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int sub_strip_idx, int x0
     const bool dark_bg = (cur_bg_ == Backdrop::OledSpotlight);
     const uint16_t fg_be = dark_bg ? bswap16(pack565(255, 240, 180)) : bswap16(pack565(255, 255, 255));
     const uint16_t ol_be = dark_bg ? bswap16(pack565(20, 14, 10)) : bswap16(pack565(68, 44, 24));
-    if (ov.show_banner && ov.banner_text[0]) {
-        draw_text_centered(dst_be, x0, y0, w, h, 38, 2, ov.banner_text, fg_be, ol_be);
-    }
-    if (ov.show_hud && ov.fps_text[0]) {
-        draw_text_centered(dst_be, x0, y0, w, h, 412, 2, ov.fps_text, fg_be, ol_be);
-    }
+    auto drawTxt = [&](int screen_y, const char* txt) {
+        if (!txt || !txt[0]) return;
+        constexpr int scale = 2;
+        if (screen_y + 7 * scale + 2 < y0 || screen_y - 2 >= y0 + h) return;
+        const int len = static_cast<int>(std::strlen(txt));
+        const int start_x = (kScreenW - (len * 6 * scale - scale)) / 2;
+        for (int pass = 0; pass < 2; ++pass) {
+            const uint16_t col = (pass == 0) ? ol_be : fg_be;
+            for (int ci = 0; ci < len; ++ci) {
+                const uint8_t* cols = find_glyph(txt[ci]);
+                const int gx = start_x + ci * 6 * scale;
+                for (int c = 0; c < 5; ++c) {
+                    const uint8_t bits = cols[c];
+                    if (!bits) continue;
+                    for (int r = 0; r < 7; ++r) {
+                        if (!(bits & (1u << r))) continue;
+                        const int px = gx + c * scale;
+                        const int py = screen_y + r * scale;
+                        const int o0 = (pass == 0) ? -1 : 0;
+                        const int o1 = (pass == 0) ? scale : (scale - 1);
+                        for (int oy = o0; oy <= o1; ++oy) {
+                            const int ly = py + oy - y0;
+                            if (static_cast<unsigned>(ly) >= static_cast<unsigned>(h)) continue;
+                            for (int ox = o0; ox <= o1; ++ox) {
+                                const int lx = px + ox - x0;
+                                if (static_cast<unsigned>(lx) < static_cast<unsigned>(w)) dst_be[ly * dst_stride + lx] = col;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if (ov.show_banner && ov.banner_text[0]) drawTxt(38, ov.banner_text);
+    if (ov.show_hud && ov.fps_text[0]) drawTxt(412, ov.fps_text);
 }
 
 } // namespace clay3d

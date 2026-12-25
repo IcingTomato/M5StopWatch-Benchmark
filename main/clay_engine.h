@@ -54,32 +54,34 @@ public:
 
     bool init();
 
-    // Split prepareFrame for dual-core vertex transformation!
+    // Dual-core parallel frame preparation (vertex transform + backface cull & sub-strip count)!
     void beginPrepare(const AnimState& anim);
     void transformVertsRange(int start_idx, int end_idx);
-    void binTriangles(RenderStats& out_stats);
+    void computeDynamicSplitX();
+    int splitX() const { return split_x_; }
+    void cullTrianglesRange(int worker_id, int start_tri, int end_tri);
+    void finishBinning(RenderStats& out_stats);
     int vertCount() const;
+    int triCount() const;
 
-    void renderSubStrip(int core_id, int sub_strip_idx, int x0, int y0, int w, int h,
-                        uint16_t* dst_be, const FrameOverlay& ov,
+    void renderSubStrip(int core_id, int tile_idx, int x0, int y0, int w, int h,
+                        int dst_stride, uint16_t* dst_be, const FrameOverlay& ov,
                         uint32_t* out_bg_us = nullptr, uint32_t* out_tri_us = nullptr) const;
 
 private:
     void buildMatcaps();
 
     // Direct pre-swapped big-endian RGB565 32x32 MatCaps in internal SRAM (38 KB total!)
-    // 8 AO levels each for Golden Yellow & Buttercream -> 1-cycle lookup, ZERO RGB math per pixel!
     uint16_t* mat_yellow_ = nullptr; // 8 x 32 x 32 = 16 KB
     uint16_t* mat_cream_  = nullptr; // 8 x 32 x 32 = 16 KB
     uint16_t* mat_nose_   = nullptr; // 32 x 32 = 2 KB
     uint16_t* mat_eye_    = nullptr; // 32 x 32 = 2 KB
     uint16_t* mat_pupil_  = nullptr; // 32 x 32 = 2 KB
 
-    // Fast precomputed studio white radial & shadow LUTs (RGB565 big-endian, 32-bit packed pairs!)
+    // Precomputed studio white radial & shadow LUTs (RGB565 big-endian, 32-bit packed pairs!)
     uint16_t studio_bg_be_[64] = {};
     uint32_t studio_bg_be32_[64] = {};
     uint16_t studio_sh_be_[64] = {};
-    // Exact O(1) screen-Y -> sub-strip index LUT (0..27)
     uint8_t y_to_sub_[466] = {};
 
     // Mesh copies resident in Internal SRAM (zero Flash cache misses!)
@@ -93,7 +95,7 @@ private:
         float sx;       // exact sub-pixel screen X
         float sy;       // exact sub-pixel screen Y
         uint16_t z16;   // 0..30000 depth (smaller = closer)
-        uint8_t mu;     // 0..30 MatCap U (32x32 + Bayer dither)
+        uint8_t mu;     // 0..30 MatCap U (32x32 + XOR dither)
         uint8_t mv;     // 0..30 MatCap V
         uint8_t ao;     // 0..255 baked studio AO
         uint8_t mat;    // 0=yellow, 1=nose, 2=eye, 3=pupil, 4=cream
@@ -104,20 +106,26 @@ private:
     ScreenVert* sverts_ = nullptr;
     uint16_t* bin_tri_ = nullptr;
     int bin_offset_[kNumSubStrips + 1] = {};
-    int bin_count_[kNumSubStrips] = {};
     int16_t sub_min_x_[kNumSubStrips] = {};
     int16_t sub_max_x_[kNumSubStrips] = {};
 
-    // Pre-combined frame transform parameters (computed once per frame in beginPrepare!)
+    // Per-worker cull scratch buffers (zero contention between Core 0 & Core 1!)
+    struct CullBuf {
+        uint16_t* tri = nullptr;
+        uint8_t* s0 = nullptr;
+        uint8_t* s1 = nullptr;
+        int n_vis = 0;
+        int cnt[kNumSubStrips] = {};
+        int16_t min_x[kNumSubStrips] = {};
+        int16_t max_x[kNumSubStrips] = {};
+    } cull_[2];
+
     struct FrameXform {
-        // Combined scale + rotation + focal matrix (applied directly to PackedVert!)
         float m00, m01, m02, tx;
         float m10, m11, m12, ty;
         float m20, m21, m22, tz;
-        // Combined normal rotation matrix scaled to MatCap [0..30]
         float n00, n01, n02;
         float n10, n11, n12;
-        // Raw unscaled rotation + anim params for ear/tail vertices only
         float cy, sy, cp, sp;
         float scaleXZ, scaleY, jumpY;
         float ear_wob, tail_wag;
@@ -125,6 +133,7 @@ private:
     } xf_{};
 
     Backdrop cur_bg_ = Backdrop::StudioBright;
+    int split_x_ = 234;
     int shadow_cx_ = 234;
     int shadow_cy_ = 368;
     int shadow_rx_ = 122;

@@ -189,7 +189,7 @@ FaceCalib calibrateFace(const std::vector<Vec3>& verts, const std::vector<Indexe
     }
     const float headCx = 0.5f * (headMinX + headMaxX);
     cal.nose = sampleAt(205, 174);
-    cal.nose.x -= 0.010f;
+    cal.nose.x -= 0.018f; // gently center nose horizontally under symmetric eyes while hugging sculpted ridge
     cal.nose.y -= 0.004f;
 
     // Pick front-facing surface vertex closest in (x, y) to (tx, ty) (never drifting inward!)
@@ -208,12 +208,12 @@ FaceCalib calibrateFace(const std::vector<Vec3>& verts, const std::vector<Indexe
         return bestP;
     };
     const float eyeMidX = headCx;
-    const float eyeSepHalf = 0.098f;
-    const float eyeY = 0.480f;
+    const float eyeSepHalf = 0.096f;
+    const float eyeY = 0.468f;
     cal.eyeR = sampleFrontXY(eyeMidX - eyeSepHalf, eyeY);
     cal.eyeL = sampleFrontXY(eyeMidX + eyeSepHalf, eyeY);
-    cal.eyeRr = 0.078f;
-    cal.eyeLr = 0.078f;
+    cal.eyeRr = 0.072f;
+    cal.eyeLr = 0.072f;
     std::printf("Head X=[%.3f, %.3f] cx=%.3f | Symmetric eyes: eyeR=(%.3f,%.3f,%.3f) eyeL=(%.3f,%.3f,%.3f) nose=(%.3f,%.3f,%.3f)\n",
                 headMinX, headMaxX, headCx,
                 cal.eyeR.x, cal.eyeR.y, cal.eyeR.z, cal.eyeL.x, cal.eyeL.y, cal.eyeL.z,
@@ -329,54 +329,15 @@ void recenterForeheadEyes(std::vector<Vec3>& verts, const std::vector<IndexedTri
     cal.eyeR = sampleExactXY(targetRx, targetRy);
     cal.eyeL = sampleExactXY(targetLx, targetLy);
 
-    // Compute smooth vertex normals on the symmetrized forehead & average eye normals cleanly
-    std::vector<Vec3> nrm(nV, {0, 0, 0});
-    for (const auto& t : tris) {
-        Vec3 fn = cross(verts[t.b] - verts[t.a], verts[t.c] - verts[t.a]);
-        nrm[t.a] = nrm[t.a] + fn; nrm[t.b] = nrm[t.b] + fn; nrm[t.c] = nrm[t.c] + fn;
-    }
-    for (Vec3& n : nrm) n = normalize(n);
+    // Forward-facing mirror-symmetric eyeball axes (~14 deg natural gentle tilt -> equal top/bottom white rim, zero frog-eyes from above!)
+    cal.eyeRN = normalize({-0.14f, 0.24f, 0.960f});
+    cal.eyeLN = normalize({+0.14f, 0.24f, 0.960f});
 
-    auto avgNormalAt = [&](Vec3 c) -> Vec3 {
-        Vec3 s = {0, 0, 0};
-        for (uint32_t i : active) {
-            if (length(verts[i] - c) < 0.04f) s = s + nrm[i];
-        }
-        return normalize(s);
-    };
-    Vec3 nR = avgNormalAt(cal.eyeR);
-    Vec3 nL = avgNormalAt(cal.eyeL);
-    // Enforce exact mirror-symmetric eye normals so 3/4 views from left & right look 100% consistent!
-    float avgNx = 0.5f * (std::fabs(nR.x) + std::fabs(nL.x));
-    float avgNy = 0.5f * (nR.y + nL.y);
-    float avgNz = 0.5f * (nR.z + nL.z);
-    cal.eyeRN = normalize({-avgNx, avgNy, avgNz});
-    cal.eyeLN = normalize({+avgNx, avgNy, avgNz});
-
-    // Gently raise two clean, truly spherical 3D eye domes (+0.014 along each eye's own tangent normal!)
-    auto raiseDome = [&](Vec3 c, Vec3 nEye, float R) {
-        Vec3 uAxis = normalize(cross(Vec3{0, 1, 0}, nEye));
-        Vec3 vAxis = cross(nEye, uAxis);
-        for (uint32_t i : active) {
-            Vec3 d = verts[i] - c;
-            if (dot(d, nEye) < -0.06f) continue;
-            float r = std::hypot(dot(d, uAxis), dot(d, vAxis)) / R;
-            if (r < 1.06f) {
-                float bump = std::cos(clampf(r / 1.06f, 0.0f, 1.0f) * PI * 0.5f);
-                bump = bump * bump * 0.014f;
-                verts[i] = verts[i] + nEye * bump;
-            }
-        }
-    };
-    raiseDome(cal.eyeR, cal.eyeRN, cal.eyeRr);
-    raiseDome(cal.eyeL, cal.eyeLN, cal.eyeLr);
-
-    cal.eyeR = sampleExactXY(targetRx, targetRy);
-    cal.eyeL = sampleExactXY(targetLx, targetLy);
-    std::printf("Symmetrized forehead (%zu verts): eyeR=(%.3f,%.3f,%.3f) nR=(%.2f,%.2f,%.2f) | eyeL=(%.3f,%.3f,%.3f) nL=(%.2f,%.2f,%.2f)\n",
+    // Leave forehead completely smooth golden-yellow (true 3D spherical button eyes are embedded cleanly after decimation!)
+    std::printf("Symmetrized clean forehead (%zu verts): eyeR=(%.3f,%.3f,%.3f) | eyeL=(%.3f,%.3f,%.3f)\n",
                 active.size(),
-                cal.eyeR.x, cal.eyeR.y, cal.eyeR.z, cal.eyeRN.x, cal.eyeRN.y, cal.eyeRN.z,
-                cal.eyeL.x, cal.eyeL.y, cal.eyeL.z, cal.eyeLN.x, cal.eyeLN.y, cal.eyeLN.z);
+                cal.eyeR.x, cal.eyeR.y, cal.eyeR.z,
+                cal.eyeL.x, cal.eyeL.y, cal.eyeL.z);
 }
 
 // 2. Compute exact approved vertex class on full 750k welded mesh!
@@ -485,14 +446,9 @@ void classifyHighResMesh(const std::vector<Vec3>& verts, const std::vector<Index
         for (uint32_t v : add) bellyVis[v] = 1;
     }
 
-    // Classify every vertex using TRUE 3D surface tangent-plane circles for eyes & pupils!
-    // Zero diagonal stretching in 3/4 & side views, perfectly concentric from every 360° angle!
-    const float na = 0.175f;
+    // Classify body, cream belly, and clean level black nose (eyes are added as true 3D forward-facing button spheres!)
+    const float na = 0.05f;
     const float cna = std::cos(na), sna = std::sin(na);
-    const Vec3 uR = normalize(cross(Vec3{0, 1, 0}, cal.eyeRN));
-    const Vec3 vR = cross(cal.eyeRN, uR);
-    const Vec3 uL = normalize(cross(Vec3{0, 1, 0}, cal.eyeLN));
-    const Vec3 vL = cross(cal.eyeLN, uL);
 
     vertCls.assign(nV, 0);
     for (size_t i = 0; i < nV; ++i) {
@@ -504,25 +460,7 @@ void classifyHighResMesh(const std::vector<Vec3>& verts, const std::vector<Index
                     + (dny * dny) / (cal.noseRy * cal.noseRy)
                     + (dn.z * dn.z) / (cal.noseRx * cal.noseRx * 1.6f);
 
-        float dEyeR = 9.0f, dEyeL = 9.0f, dPupR = 9.0f, dPupL = 9.0f;
-        if (mp.z > 0.38f) {
-            Vec3 dR = mp - cal.eyeR;
-            if (dot(dR, cal.eyeRN) > -0.06f && length(dR) < 0.14f) {
-                float rR = std::hypot(dot(dR, uR), dot(dR, vR));
-                dEyeR = rR / cal.eyeRr;
-                dPupR = rR / (cal.eyeRr * 0.55f);
-            }
-            Vec3 dL = mp - cal.eyeL;
-            if (dot(dL, cal.eyeLN) > -0.06f && length(dL) < 0.14f) {
-                float rL = std::hypot(dot(dL, uL), dot(dL, vL));
-                dEyeL = rL / cal.eyeLr;
-                dPupL = rL / (cal.eyeLr * 0.55f);
-            }
-        }
-
         if (noseD < 1.0f && mp.z > cal.nose.z - 0.11f) vertCls[i] = 2;
-        else if (dPupR < 1.0f || dPupL < 1.0f) vertCls[i] = 4;
-        else if (dEyeR < 1.0f || dEyeL < 1.0f) vertCls[i] = 3;
         else if (bellyVis[i]) vertCls[i] = 1;
         else vertCls[i] = 0;
     }
@@ -1363,7 +1301,80 @@ int main(int argc, char** argv) {
         outTris.push_back({a, b, d});
     }
 
-    std::printf("Final split-seam mesh: %zu verts, %zu tris (flash ~%.1f KB)\n",
+    // Append TWO true 3D forward-facing spherical button eyes + concentric pure-black pupils!
+    // Embedded cleanly into the symmetrized forehead -> PERFECT circles from front, 3/4, side, AND top-down!
+    auto appendButtonEye = [&](Vec3 surfCenter, Vec3 fwd, float R) {
+        // Embed sphere center cleanly so ALL 360 deg of the white rim clear the snout slope equally (zero bottom clipping!)
+        Vec3 c = surfCenter - fwd * (R * 0.12f);
+        Vec3 right = normalize(cross(Vec3{0, 1, 0}, fwd));
+        Vec3 up = cross(fwd, right);
+        constexpr int kSeg = 16;
+        constexpr float kZDepth = 0.62f; // sleek plush/vinyl button dome proportion
+
+        auto pushEyeVert = [&](Vec3 pos, Vec3 n, uint8_t mat) -> uint32_t {
+            OutVert ov{};
+            float py = pos.y + yShift;
+            ov.x  = static_cast<int16_t>(clampi(static_cast<int>(std::lround(pos.x * 8192.0f)), -32767, 32767));
+            ov.y  = static_cast<int16_t>(clampi(static_cast<int>(std::lround(py    * 8192.0f)), -32767, 32767));
+            ov.z  = static_cast<int16_t>(clampi(static_cast<int>(std::lround(pos.z * 8192.0f)), -32767, 32767));
+            ov.nx = static_cast<int8_t>(clampi(static_cast<int>(std::lround(n.x * 127.0f)), -127, 127));
+            ov.ny = static_cast<int8_t>(clampi(static_cast<int>(std::lround(n.y * 127.0f)), -127, 127));
+            ov.nz = static_cast<int8_t>(clampi(static_cast<int>(std::lround(n.z * 127.0f)), -127, 127));
+            ov.ao = 255;
+            ov.mat = mat;
+            ov.part = 0;
+            uint32_t id = static_cast<uint32_t>(outVerts.size());
+            outVerts.push_back(ov);
+            return id;
+        };
+
+        auto makeRing = [&](float thetaDeg, uint8_t mat, std::vector<uint32_t>& ring) {
+            ring.resize(kSeg);
+            float th = thetaDeg * PI / 180.0f;
+            float st = std::sin(th), ct = std::cos(th);
+            for (int k = 0; k < kSeg; ++k) {
+                float ph = (2.0f * PI * k) / kSeg;
+                Vec3 dir = right * (st * std::cos(ph)) + up * (st * std::sin(ph)) + fwd * (ct * kZDepth);
+                Vec3 pos = c + dir * R;
+                Vec3 n = normalize(right * (st * std::cos(ph)) + up * (st * std::sin(ph)) + fwd * (ct / kZDepth));
+                ring[k] = pushEyeVert(pos, n, mat);
+            }
+        };
+
+        auto stitchRing = [&](const std::vector<uint32_t>& r0, const std::vector<uint32_t>& r1) {
+            for (int k = 0; k < kSeg; ++k) {
+                int kn = (k + 1) % kSeg;
+                // Outward CCW winding when looking against fwd (+Z)
+                outTris.push_back({r0[k], r1[k], r1[kn]});
+                outTris.push_back({r0[k], r1[kn], r0[kn]});
+            }
+        };
+
+        // Pure black concentric pupil (0 deg .. 36 deg -> ~59% radius of eyeball, dead center inside white ring!)
+        uint32_t pole = pushEyeVert(c + fwd * (R * kZDepth), fwd, 3);
+        std::vector<uint32_t> p1, p2, w0, w1, w2, w3;
+        makeRing(18.0f, 3, p1);
+        makeRing(36.0f, 3, p2);
+        for (int k = 0; k < kSeg; ++k) {
+            int kn = (k + 1) % kSeg;
+            outTris.push_back({pole, p1[k], p1[kn]});
+        }
+        stitchRing(p1, p2);
+
+        // Crisp white sclera hemisphere (36 deg -> 128 deg, tucked deep behind sloped forehead with zero seam gaps!)
+        makeRing(36.0f, 2, w0);
+        makeRing(62.0f, 2, w1);
+        makeRing(90.0f, 2, w2);
+        makeRing(128.0f, 2, w3);
+        stitchRing(w0, w1);
+        stitchRing(w1, w2);
+        stitchRing(w2, w3);
+    };
+
+    appendButtonEye(cal.eyeR, cal.eyeRN, cal.eyeRr);
+    appendButtonEye(cal.eyeL, cal.eyeLN, cal.eyeLr);
+
+    std::printf("Final split-seam + 3D button eyes mesh: %zu verts, %zu tris (flash ~%.1f KB)\n",
                 outVerts.size(), outTris.size(),
                 (outVerts.size() * 12.0 + outTris.size() * 6.0) / 1024.0);
 
