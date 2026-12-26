@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SANKUAI MOUSE — WebAssembly 3D Benchmark</title>
+  <style>
+    :root {
+      --bg: #07080c;
+      --panel: #11131b;
+      --panel-border: rgba(255, 255, 255, 0.08);
+      --text: #eef1f6;
+      --muted: #8b95a7;
+      --gold: #ffd648;
+      --mint: #78ffa8;
+      --accent: #ffb800;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 30% 25%, rgba(255, 200, 40, 0.07), transparent 46%),
+        radial-gradient(circle at 75% 80%, rgba(120, 255, 168, 0.045), transparent 44%),
+        var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .layout {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 36px;
+      max-width: 1020px;
+      width: 100%;
+    }
+
+    /* M5Stack StopWatch Round AMOLED Bezel */
+    .watch-stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 548px;
+      height: 546px;
+    }
+
+    .watch-bezel {
+      position: relative;
+      z-index: 2;
+      width: 508px;
+      height: 506px;
+      border-radius: 50%;
+      background:
+        linear-gradient(145deg, #2b2f3a 0%, #14171f 48%, #0c0e14 100%);
+      padding: 20px;
+      box-shadow:
+        0 32px 80px rgba(0, 0, 0, 0.85),
+        0 0 0 1px rgba(255, 255, 255, 0.12),
+        inset 0 2px 4px rgba(255, 255, 255, 0.14),
+        inset 0 -4px 10px rgba(0, 0, 0, 0.85);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .watch-inner-ring {
+      width: 468px;
+      height: 466px;
+      border-radius: 50%;
+      background: #000000;
+      overflow: hidden;
+      box-shadow:
+        inset 0 0 0 2px rgba(255, 255, 255, 0.06),
+        0 0 24px rgba(0, 0, 0, 0.9);
+      position: relative;
+    }
+
+    #screen {
+      width: 468px;
+      height: 466px;
+      display: block;
+      cursor: grab;
+      touch-action: none;
+      image-rendering: pixelated;
+    }
+
+    #screen:active { cursor: grabbing; }
+
+    /* Authentic M5StopWatch radial perimeter buttons:
+       BtnA (Yellow, 10:30 / -44deg), BtnB (Blue, 1:30 / +44deg), PWR (Red, 7:30 / -136deg) */
+    .hw-btn-anchor {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 0;
+      height: 0;
+      z-index: 1;
+    }
+
+    .hw-btn-anchor.anchor-a { transform: rotate(-44deg) translateY(-251px); }
+    .hw-btn-anchor.anchor-b { transform: rotate(44deg) translateY(-251px); }
+    .hw-btn-anchor.anchor-pwr { transform: rotate(-136deg) translateY(-248px); }
+
+    .hw-btn {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 82px;
+      height: 30px;
+      transform: translate(-50%, -50%);
+      border-radius: 16px 16px 6px 6px;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      cursor: pointer;
+      transition: transform 0.08s ease, filter 0.15s ease;
+    }
+
+    .hw-btn:hover { filter: brightness(1.12); }
+    .hw-btn:active { transform: translate(-50%, calc(-50% + 4px)); }
+
+    .hw-btn.btn-a {
+      background: linear-gradient(180deg, #ffd23f 0%, #f5a600 55%, #c77b00 100%);
+      box-shadow:
+        0 -4px 16px rgba(255, 190, 30, 0.32),
+        inset 0 2px 3px rgba(255, 255, 255, 0.45);
+    }
+
+    .hw-btn.btn-b {
+      background: linear-gradient(180deg, #4da6ff 0%, #1c7ef2 55%, #0e58b8 100%);
+      box-shadow:
+        0 -4px 16px rgba(45, 140, 255, 0.34),
+        inset 0 2px 3px rgba(255, 255, 255, 0.42);
+    }
+
+    .hw-btn.btn-pwr {
+      width: 62px;
+      height: 24px;
+      border-radius: 12px 12px 5px 5px;
+      background: linear-gradient(180deg, #f2574f 0%, #cc2922 58%, #8f1611 100%);
+      box-shadow:
+        0 -3px 12px rgba(235, 65, 55, 0.28),
+        inset 0 1px 2px rgba(255, 255, 255, 0.35);
+    }
+
+    .hw-tag {
+      position: absolute;
+      z-index: 3;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      pointer-events: none;
+      opacity: 0.85;
+      white-space: nowrap;
+    }
+
+    .hw-tag.tag-a { left: 26px; top: 44px; color: #ffd24d; }
+    .hw-tag.tag-b { right: 26px; top: 44px; color: #5eb2ff; }
+    .hw-tag.tag-pwr { left: 28px; bottom: 48px; color: #f06a63; opacity: 0.72; font-size: 10px; }
+
+    /* Right side benchmark dashboard */
+    .panel {
+      width: 400px;
+      background: var(--panel);
+      border: 1px solid var(--panel-border);
+      border-radius: 20px;
+      padding: 20px 22px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .header {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .badge-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(255, 214, 72, 0.12);
+      color: var(--gold);
+      border: 1px solid rgba(255, 214, 72, 0.25);
+    }
+
+    .badge.green {
+      background: rgba(120, 255, 168, 0.10);
+      color: var(--mint);
+      border-color: rgba(120, 255, 168, 0.24);
+    }
+
+    .title {
+      font-size: 22px;
+      font-weight: 750;
+      letter-spacing: 0.02em;
+      color: var(--text);
+    }
+
+    .subtitle {
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    .stat-card {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .stat-label {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+    }
+
+    .stat-value {
+      font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .stat-value.mint { color: var(--mint); }
+    .stat-value.gold { color: var(--gold); }
+
+    .stat-sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      margin-bottom: 8px;
+    }
+
+    .btn-row {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+
+    .btn-row.four {
+      grid-template-columns: repeat(2, 1fr);
+    }
+
+    button.ctrl {
+      appearance: none;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 9px 12px;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.06s ease;
+    }
+
+    button.ctrl:hover {
+      background: rgba(255, 255, 255, 0.10);
+      border-color: rgba(255, 255, 255, 0.20);
+    }
+
+    button.ctrl:active { transform: scale(0.98); }
+
+    button.ctrl.active {
+      background: rgba(255, 214, 72, 0.16);
+      border-color: rgba(255, 214, 72, 0.50);
+      color: var(--gold);
+    }
+
+    button.ctrl.primary {
+      width: 100%;
+      background: linear-gradient(135deg, #ffd648 0%, #ffaa1d 100%);
+      border: none;
+      color: #141106;
+      font-weight: 750;
+      padding: 11px 14px;
+      font-size: 13.5px;
+      box-shadow: 0 8px 24px rgba(255, 190, 40, 0.25);
+    }
+
+    button.ctrl.primary:hover {
+      filter: brightness(1.06);
+    }
+
+    button.ctrl.primary:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+
+    .bench-box {
+      background: rgba(120, 255, 168, 0.05);
+      border: 1px solid rgba(120, 255, 168, 0.18);
+      border-radius: 12px;
+      padding: 11px 13px;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.6;
+      color: #cfe9d8;
+      display: none;
+    }
+
+    .bench-box.show { display: block; }
+    .bench-box strong { color: var(--mint); }
+
+    .foot-note {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.5;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      padding-top: 10px;
+    }
+
+    .foot-note code {
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.07);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    .status-err {
+      color: #ff7b7b;
+      font-size: 13px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 80, 80, 0.12);
+      border: 1px solid rgba(255, 80, 80, 0.3);
+      display: none;
+    }
+
+    @media (max-width: 560px) {
+      .watch-stage {
+        transform: scale(0.70);
+        margin: -76px 0;
+      }
+      .panel { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main class="layout">
+    <section class="watch-stage" aria-label="M5StopWatch Round AMOLED Viewport">
+      <div class="hw-btn-anchor anchor-a">
+        <button class="hw-btn btn-a" id="hwBtnA" title="BtnA (黄键 / 左上): 切换渲染模式 (RGB565 / 24-bit / Wireframe)"></button>
+      </div>
+      <div class="hw-btn-anchor anchor-b">
+        <button class="hw-btn btn-b" id="hwBtnB" title="BtnB (蓝键 / 右上): 恢复自动旋转 / 切换 HUD"></button>
+      </div>
+      <div class="hw-btn-anchor anchor-pwr">
+        <button class="hw-btn btn-pwr" id="hwBtnPwr" title="PWR (红键 / 左下): 重置视角并恢复自动旋转"></button>
+      </div>
+      <span class="hw-tag tag-a">BtnA</span>
+      <span class="hw-tag tag-b">BtnB</span>
+      <span class="hw-tag tag-pwr">PWR</span>
+      <div class="watch-bezel">
+        <div class="watch-inner-ring">
+          <canvas id="screen" width="468" height="466"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <div class="header">
+        <div class="badge-row">
+          <span class="badge">UTAH TEAPOT STYLE</span>
+          <span class="badge green" id="wasmBadge">WASM LOADING...</span>
+        </div>
+        <h1 class="title">SANKUAI MOUSE 3D</h1>
+        <p class="subtitle">
+          直接编译自 ESP32-S3 原版 C++ 软光栅管线与 2,700 面弧度补偿网格（纯 WebAssembly，零 WebGL / 零外部依赖）。拖拽表盘可自由观察。
+        </p>
+      </div>
+
+      <div id="errBox" class="status-err"></div>
+
+      <div class="stats-grid">
+        <div class="stat-card">
+          <span class="stat-label">Display FPS</span>
+          <span class="stat-value mint" id="statFps">--.-</span>
+          <span class="stat-sub" id="statUncapped">WASM Peak: -- FPS</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">WASM Raster</span>
+          <span class="stat-value gold" id="statMs">-.-- ms</span>
+          <span class="stat-sub">CPU SW Z-Buffer</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Triangles</span>
+          <span class="stat-value" id="statTris">----</span>
+          <span class="stat-sub" id="statTotalTris">/ 2700 tris (1528v)</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Orbit Angle</span>
+          <span class="stat-value" id="statAngle">0°</span>
+          <span class="stat-sub" id="statPitch">pitch +8.0°</span>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Renderer Mode</div>
+        <div class="btn-row four">
+          <button class="ctrl active" data-mode="565">CO5300 RGB565</button>
+          <button class="ctrl" data-mode="888">24-bit Smooth</button>
+          <button class="ctrl" data-mode="wire">Solid + Wire</button>
+          <button class="ctrl" data-mode="holo">Wireframe Only</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Controls</div>
+        <div class="btn-row">
+          <button class="ctrl active" id="btnSpin">Auto Orbit: ON</button>
+          <button class="ctrl active" id="btnHud">Watch HUD: ON</button>
+          <button class="ctrl" id="btnZero">Reset 0° Front</button>
+          <button class="ctrl" id="btnTop">Inspect Top +55°</button>
+        </div>
+      </div>
+
+      <div>
+        <button class="ctrl primary" id="btnBench">Run 500-Frame Uncapped WASM Stress Bench</button>
+      </div>
+
+      <div class="bench-box" id="benchBox"></div>
+
+      <div class="foot-note">
+        与 M5StopWatch 实机一致：纯黑 <code>#000000</code> AMOLED 背景、点击无反应、拖拽自由 360° 轨道旋转。ESP32-S3 实机参考成绩：<strong>100.3–101.2 FPS</strong>（双核 240 MHz + 80 MHz QSPI）。
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    (async function () {
+      const canvas = document.getElementById('screen');
+      const ctx = canvas.getContext('2d', { alpha: true, willReadFrequently: false });
+      const errBox = document.getElementById('errBox');
+      const wasmBadge = document.getElementById('wasmBadge');
+      const statFps = document.getElementById('statFps');
+      const statUncapped = document.getElementById('statUncapped');
+      const statMs = document.getElementById('statMs');
+      const statTris = document.getElementById('statTris');
+      const statTotalTris = document.getElementById('statTotalTris');
+      const statAngle = document.getElementById('statAngle');
+      const statPitch = document.getElementById('statPitch');
+      const btnSpin = document.getElementById('btnSpin');
+      const btnHud = document.getElementById('btnHud');
+      const btnZero = document.getElementById('btnZero');
+      const btnTop = document.getElementById('btnTop');
+      const btnBench = document.getElementById('btnBench');
+      const benchBox = document.getElementById('benchBox');
+      const modeButtons = Array.from(document.querySelectorAll('[data-mode]'));
+
+      function showError(msg) {
+        errBox.textContent = msg;
+        errBox.style.display = 'block';
+      }
+
+      let wasm;
+      let wasmBytesLen = 0;
+      try {
+        const resp = await fetch('./sankuai_mouse.wasm', { cache: 'no-store' });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading sankuai_mouse.wasm`);
+        const bytes = await resp.arrayBuffer();
+        wasmBytesLen = bytes.byteLength;
+        // Zero-import standalone WebAssembly module!
+        const result = await WebAssembly.instantiate(bytes, {});
+        wasm = result.instance.exports;
+      } catch (e) {
+        showError(`WebAssembly 加载失败：${e.message}（请通过本地 HTTP 服务打开，而非 file://）`);
+        wasmBadge.textContent = 'WASM ERROR';
+        return;
+      }
+
+      wasm.wasm_init();
+      const W = wasm.wasm_width();
+      const H = wasm.wasm_height();
+      const totalVerts = wasm.wasm_vert_count();
+      const totalTris = wasm.wasm_tri_count();
+      const fbPtr = wasm.wasm_fb_ptr();
+
+      // Zero-copy view directly into WASM linear memory!
+      const fbView = new Uint8ClampedArray(wasm.memory.buffer, fbPtr, W * H * 4);
+      const imgData = new ImageData(fbView, W, H);
+
+      wasmBadge.textContent = `WASM ${(wasmBytesLen / 1024).toFixed(1)} KB · 0 IMPORTS`;
+      statTotalTris.textContent = `/ ${totalTris} tris (${totalVerts}v)`;
+
+      // Benchmark camera & state (matches main.cpp Utah-Teapot orbit & inertia!)
+      let yaw = 0.0;
+      let pitch = 0.14;
+      let yawVel = 0.0;
+      let pitchVel = 0.0;
+      let autoSpin = true;
+      let showHud = true;
+      let modeFlags = 1; // bit0=RGB565, bit1=wire overlay, bit2=wire only
+
+      let dragging = false;
+      let dragDist = 0;
+      let lastX = 0;
+      let lastY = 0;
+      let lastDragT = 0;
+
+      function syncUi() {
+        btnSpin.textContent = `Auto Orbit: ${autoSpin ? 'ON' : 'OFF'}`;
+        btnSpin.classList.toggle('active', autoSpin);
+        btnHud.textContent = `Watch HUD: ${showHud ? 'ON' : 'OFF'}`;
+        btnHud.classList.toggle('active', showHud);
+        modeButtons.forEach((b) => {
+          const m = b.dataset.mode;
+          const active =
+            (m === '565' && modeFlags === 1) ||
+            (m === '888' && modeFlags === 0) ||
+            (m === 'wire' && modeFlags === 3) ||
+            (m === 'holo' && modeFlags === 4);
+          b.classList.toggle('active', active);
+        });
+      }
+
+      modeButtons.forEach((b) => {
+        b.addEventListener('click', () => {
+          const m = b.dataset.mode;
+          if (m === '565') modeFlags = 1;
+          else if (m === '888') modeFlags = 0;
+          else if (m === 'wire') modeFlags = 3;
+          else if (m === 'holo') modeFlags = 4;
+          syncUi();
+        });
+      });
+
+      btnSpin.addEventListener('click', () => {
+        autoSpin = !autoSpin;
+        if (autoSpin) { yawVel = 0; pitchVel = 0; }
+        syncUi();
+      });
+
+      btnHud.addEventListener('click', () => {
+        showHud = !showHud;
+        syncUi();
+      });
+
+      btnZero.addEventListener('click', () => {
+        autoSpin = false;
+        yaw = 0.0;
+        pitch = 0.10;
+        yawVel = 0;
+        pitchVel = 0;
+        syncUi();
+      });
+
+      btnTop.addEventListener('click', () => {
+        autoSpin = false;
+        yaw = 0.0;
+        pitch = 55.0 * Math.PI / 180.0;
+        yawVel = 0;
+        pitchVel = 0;
+        syncUi();
+      });
+
+      // Physical Watch Buttons
+      document.getElementById('hwBtnA').addEventListener('click', () => {
+        // Cycle RGB565 -> 24-bit -> Solid+Wire -> Wireframe
+        if (modeFlags === 1) modeFlags = 0;
+        else if (modeFlags === 0) modeFlags = 3;
+        else if (modeFlags === 3) modeFlags = 4;
+        else modeFlags = 1;
+        syncUi();
+      });
+
+      document.getElementById('hwBtnB').addEventListener('click', () => {
+        if (!autoSpin) {
+          autoSpin = true;
+          yawVel = 0;
+          pitchVel = 0;
+        } else {
+          showHud = !showHud;
+        }
+        syncUi();
+      });
+
+      document.getElementById('hwBtnPwr').addEventListener('click', () => {
+        yaw = 0.0;
+        pitch = 0.14;
+        yawVel = 0;
+        pitchVel = 0;
+        autoSpin = true;
+        showHud = true;
+        syncUi();
+      });
+
+      // Pointer drag-to-orbit (taps/clicks do NOTHING, just like M5StopWatch!)
+      canvas.addEventListener('pointerdown', (e) => {
+        dragging = true;
+        dragDist = 0;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        lastDragT = performance.now();
+        canvas.setPointerCapture(e.pointerId);
+      });
+
+      canvas.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const now = performance.now();
+        const dt = Math.max(0.004, (now - lastDragT) * 0.001);
+        const dx = e.clientX - lastX;
+        const dy = e.clientY - lastY;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        lastDragT = now;
+        dragDist += Math.abs(dx) + Math.abs(dy);
+        if (dragDist > 8) {
+          autoSpin = false;
+          yaw += dx * 0.011;
+          pitch = Math.max(-0.60, Math.min(0.78, pitch + dy * 0.008));
+          yawVel = (dx * 0.011) / dt;
+          pitchVel = (dy * 0.008) / dt;
+          syncUi();
+        }
+      });
+
+      const endDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+      };
+      canvas.addEventListener('pointerup', endDrag);
+      canvas.addEventListener('pointercancel', endDrag);
+
+      // 500-Frame Uncapped WebAssembly Stress Benchmark
+      btnBench.addEventListener('click', () => {
+        btnBench.disabled = true;
+        btnBench.textContent = 'Running 500 full 360° WASM frames...';
+        requestAnimationFrame(() => {
+          const N = 500;
+          let sumVis = 0;
+          const t0 = performance.now();
+          for (let i = 0; i < N; ++i) {
+            const a = (i / N) * Math.PI * 2.0;
+            const p = 0.14 + 0.16 * Math.sin(a * 2.0);
+            sumVis += wasm.wasm_render(a, p, 9999, showHud ? 1 : 0, modeFlags);
+          }
+          const elapsedMs = performance.now() - t0;
+          const fps = (N * 1000.0) / elapsedMs;
+          const msPerFrame = elapsedMs / N;
+          const mTrisPerSec = (totalTris * fps) / 1e6;
+          const ratioEsp = fps / 100.7;
+
+          benchBox.innerHTML =
+            `<strong>500-FRAME WASM STRESS RESULT</strong><br>` +
+            `Speed  : <strong>${fps.toFixed(1)} FPS</strong> (${msPerFrame.toFixed(3)} ms/f)<br>` +
+            `Rate   : ${mTrisPerSec.toFixed(2)} MTris/s (avg ${(sumVis / N).toFixed(0)} vis)<br>` +
+            `vs MCU : <strong>${ratioEsp.toFixed(1)}×</strong> ESP32-S3 (100.7 FPS @ 240MHz)`;
+          benchBox.classList.add('show');
+          btnBench.disabled = false;
+          btnBench.textContent = 'Run 500-Frame Uncapped WASM Stress Bench';
+        });
+      });
+
+      // Main animation loop
+      let tStart = performance.now();
+      let prevT = tStart;
+      let fpsWinT = tStart;
+      let fpsFrames = 0;
+      let displayFps = 0;
+      let smoothWasmMs = 0;
+      let uiAccum = 0;
+
+      syncUi();
+
+      function tick(now) {
+        const dt = Math.max(0.001, Math.min(0.08, (now - prevT) * 0.001));
+        const nowS = (now - tStart) * 0.001;
+        prevT = now;
+
+        if (!dragging) {
+          if (autoSpin) {
+            yaw += 0.90 * dt;
+            const targetPitch = 0.14 + 0.16 * Math.sin(nowS * 0.55);
+            pitch += (targetPitch - pitch) * Math.min(1.0, 3.0 * dt);
+          } else {
+            yaw += yawVel * dt;
+            pitch = Math.max(-0.60, Math.min(0.78, pitch + pitchVel * dt));
+            const damp = Math.exp(-5.0 * dt);
+            yawVel *= damp;
+            pitchVel *= damp;
+          }
+        }
+
+        const fps10 = Math.round(displayFps * 10);
+        const r0 = performance.now();
+        const visTris = wasm.wasm_render(yaw, pitch, fps10, showHud ? 1 : 0, modeFlags);
+        const wasmMs = performance.now() - r0;
+        smoothWasmMs = smoothWasmMs === 0 ? wasmMs : smoothWasmMs * 0.88 + wasmMs * 0.12;
+
+        ctx.putImageData(imgData, 0, 0);
+
+        ++fpsFrames;
+        if (now - fpsWinT >= 400) {
+          displayFps = (fpsFrames * 1000.0) / (now - fpsWinT);
+          fpsFrames = 0;
+          fpsWinT = now;
+        }
+
+        uiAccum += dt;
+        if (uiAccum >= 0.12) {
+          uiAccum = 0;
+          statFps.textContent = displayFps > 0 ? displayFps.toFixed(1) : '--.-';
+          const peak = smoothWasmMs > 0.01 ? (1000.0 / smoothWasmMs) : 0;
+          statUncapped.textContent = peak > 0 ? `WASM Peak: ~${peak.toFixed(0)} FPS` : 'WASM Peak: --';
+          statMs.textContent = `${smoothWasmMs.toFixed(2)} ms`;
+          statTris.textContent = `${visTris}`;
+          let deg = ((yaw * 180 / Math.PI) % 360 + 360) % 360;
+          statAngle.textContent = `${deg.toFixed(0)}°`;
+          const pdeg = pitch * 180 / Math.PI;
+          statPitch.textContent = `pitch ${pdeg >= 0 ? '+' : ''}${pdeg.toFixed(1)}°`;
+        }
+
+        requestAnimationFrame(tick);
+      }
+
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
