@@ -621,8 +621,8 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
         const uint16_t gold_be = bswap16(pack565(255, 214, 72));
         const uint16_t dim_be  = bswap16(pack565(148, 156, 170));
         const uint16_t fps_be  = bswap16(pack565(120, 255, 168));
-        drawTxt(30, 2, ov.title_text, gold_be);
-        drawTxt(50, 1, ov.sub_text, dim_be);
+        drawTxt(34, 2, ov.title_text, gold_be);
+        drawTxt(54, 1, ov.sub_text, dim_be);
         drawTxt(412, 2, ov.fps_text, fps_be);
     }
 }

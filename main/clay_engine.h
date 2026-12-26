@@ -11,7 +11,7 @@ struct AnimState {
 
 struct FrameOverlay {
     bool show_hud = true;
-    char title_text[28] = "YELLOW DOG";
+    char title_text[28] = "SANKUAI MOUSE";
     char sub_text[28] = "2088 TRIS  TE:OFF";
     char fps_text[24] = "";
 };

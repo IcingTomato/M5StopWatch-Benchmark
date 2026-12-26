@@ -15,7 +15,7 @@
 
 namespace {
 
-constexpr const char* kTag = "UTAH_DOG";
+constexpr const char* kTag = "SANKUAI_MOUSE";
 
 raw_hw::Co5300Raw g_disp;
 clay3d::ClayEngine g_engine;
@@ -184,7 +184,7 @@ extern "C" void app_main(void) {
     usb_serial_jtag_driver_config_t usb_cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     usb_serial_jtag_driver_install(&usb_cfg);
 
-    ESP_LOGI(kTag, "=== Yellow Dog 3D Benchmark (Utah-Teapot Style, Pure AMOLED Black, 468x466) ===");
+    ESP_LOGI(kTag, "=== Sankuai Mouse 3D Benchmark (Utah-Teapot Style, Pure AMOLED Black, 468x466) ===");
     if (!g_disp.init(80000000)) {
         ESP_LOGE(kTag, "CO5300 init failed");
         return;
@@ -207,7 +207,7 @@ extern "C" void app_main(void) {
     float touch_drag_dist = 0.0f;
 
     clay3d::FrameOverlay ov{};
-    std::snprintf(ov.title_text, sizeof(ov.title_text), "YELLOW DOG");
+    std::snprintf(ov.title_text, sizeof(ov.title_text), "SANKUAI MOUSE");
     refresh_sub_text(ov);
     std::snprintf(ov.fps_text, sizeof(ov.fps_text), "--.- FPS");
 
