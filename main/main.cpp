@@ -23,7 +23,8 @@ clay3d::ClayEngine g_engine;
 enum class WorkerCmd : uint8_t {
     TransformVerts = 0,
     CullTris = 1,
-    RenderSubStrip = 2,
+    ScatterBins = 2,
+    RenderSubStrip = 3,
 };
 
 struct SubJob {
@@ -33,6 +34,7 @@ struct SubJob {
     int x0 = 0, y0 = 0, w = 0, h = 0, dst_stride = 0;
     uint16_t* dst = nullptr;
     const clay3d::FrameOverlay* ov = nullptr;
+    int32_t elapsed_us = 0;
 };
 
 SubJob g_job_c1{};
@@ -66,10 +68,14 @@ void IRAM_ATTR worker_task(void*) {
         if (g_job_c1.cmd == WorkerCmd::TransformVerts) {
             g_engine.transformVertsRange(g_job_c1.v_start, g_job_c1.v_end);
         } else if (g_job_c1.cmd == WorkerCmd::CullTris) {
-            g_engine.cullTrianglesRange(1, g_job_c1.v_start, g_job_c1.v_end);
+            g_engine.cullTrianglesInterleaved(1);
+        } else if (g_job_c1.cmd == WorkerCmd::ScatterBins) {
+            g_engine.scatterBinsWorker(1);
         } else {
+            const int64_t t0 = esp_timer_get_time();
             g_engine.renderSubStrip(1, g_job_c1.tile_idx, g_job_c1.x0, g_job_c1.y0,
                                     g_job_c1.w, g_job_c1.h, g_job_c1.dst_stride, g_job_c1.dst, *g_job_c1.ov);
+            g_job_c1.elapsed_us = static_cast<int32_t>(esp_timer_get_time() - t0);
         }
         g_job_done.store(seen, std::memory_order_release);
     }
@@ -193,6 +199,10 @@ extern "C" void app_main(void) {
         ESP_LOGE(kTag, "ClayEngine init failed");
         return;
     }
+    for (int i = 0; i < raw_hw::kNumStrips; ++i) {
+        const raw_hw::StripGeom& sg = g_disp.strip(i);
+        g_engine.setStripBounds(i, sg.x0, sg.w);
+    }
 
     xTaskCreatePinnedToCore(worker_task, "clay_c1", 4096, nullptr, configMAX_PRIORITIES - 2, &g_worker_task, 1);
 
@@ -219,8 +229,8 @@ extern "C" void app_main(void) {
 
         poll_serial(ov);
 
-        // Adaptive touch/button poll (60 Hz dragging, 30 Hz idle). Tapping does NOTHING!
-        const uint64_t poll_interval = last_touch.pressed ? 16000u : 33000u;
+        // Adaptive touch/button poll (60 Hz dragging, 20 Hz idle). Tapping does NOTHING!
+        const uint64_t poll_interval = last_touch.pressed ? 16000u : 50000u;
         raw_hw::TouchState touch = last_touch;
         raw_hw::InputEvent ev = raw_hw::InputEvent::None;
         bool polled_touch = false;
@@ -292,31 +302,33 @@ extern "C" void app_main(void) {
         dispatch_c1(job_seq);
         g_engine.transformVertsRange(0, v_mid);
         wait_c1(job_seq);
-        g_engine.computeDynamicSplitX();
 
-        const int t_mid = g_engine.triCount() / 2;
         g_job_c1.cmd = WorkerCmd::CullTris;
-        g_job_c1.v_start = t_mid;
-        g_job_c1.v_end = g_engine.triCount();
         dispatch_c1(job_seq);
-        g_engine.cullTrianglesRange(0, 0, t_mid);
+        g_engine.cullTrianglesInterleaved(0);
         wait_c1(job_seq);
-        g_engine.finishBinning(g_rstats);
+
+        g_engine.prepareBinOffsets(g_rstats);
+        g_job_c1.cmd = WorkerCmd::ScatterBins;
+        dispatch_c1(job_seq);
+        g_engine.scatterBinsWorker(0);
+        wait_c1(job_seq);
+        g_engine.finishPrepareTiming(g_rstats);
 
         ov.show_hud = g_show_hud;
 
-        // Dual-core dynamic L/R 50/50 split + 4-slot 80 MHz QSPI DMA streaming!
+        // Dual-core closed-loop per-strip 50/50 split + 4-slot 80 MHz QSPI DMA streaming!
         uint32_t wait_te_us = 0, wait_slot_us = 0;
         uint32_t bg_us_c0 = 0, tri_us_c0 = 0;
         const int64_t t_ren0 = esp_timer_get_time();
         g_disp.beginFrame(g_te_sync, wait_te_us);
 
-        const int split_x = g_engine.splitX();
         for (int i = 0; i < raw_hw::kNumStrips; ++i) {
             const raw_hw::StripGeom& sg = g_disp.strip(i);
             const int slot = g_disp.nextSlot();
             uint16_t* px = g_disp.acquireSlot(slot, wait_slot_us);
 
+            const int split_x = g_engine.stripSplitX(i);
             const int w0 = std::clamp(split_x - sg.x0, 0, static_cast<int>(sg.w));
             const int w1 = sg.w - w0;
 
@@ -331,9 +343,12 @@ extern "C" void app_main(void) {
             g_job_c1.ov = &ov;
 
             dispatch_c1(job_seq);
+            const int64_t t_c0_0 = esp_timer_get_time();
             g_engine.renderSubStrip(0, i * 2, sg.x0, sg.y0, w0, sg.h, sg.w, px, ov, &bg_us_c0, &tri_us_c0);
+            const int32_t c0_us = static_cast<int32_t>(esp_timer_get_time() - t_c0_0);
             wait_c1(job_seq);
             g_disp.submitStrip(slot, i);
+            g_engine.updateStripSplit(i, c0_us, g_job_c1.elapsed_us);
         }
 
         g_rstats.bg_us = bg_us_c0;

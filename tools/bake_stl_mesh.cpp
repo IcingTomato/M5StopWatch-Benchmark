@@ -340,11 +340,13 @@ void recenterForeheadEyes(std::vector<Vec3>& verts, const std::vector<IndexedTri
                 cal.eyeL.x, cal.eyeL.y, cal.eyeL.z);
 }
 
-// 2. Compute exact approved vertex class on full 750k welded mesh!
+// 2. Compute exact approved vertex class + smooth high-res normals + curvature magnitude on full 750k welded mesh!
 // 0 = golden yellow body, 1 = cream belly, 2 = black nose, 3 = white eye, 4 = black pupil
 void classifyHighResMesh(const std::vector<Vec3>& verts, const std::vector<IndexedTri>& tris,
                          const FaceCalib& cal, std::vector<uint8_t>& vertCls,
-                         std::vector<uint8_t>& triCls) {
+                         std::vector<uint8_t>& triCls,
+                         std::vector<Vec3>& outHiNormals,
+                         std::vector<float>& outHiCurv) {
     const size_t nV = verts.size();
     std::vector<Vec3> normals(nV, {0, 0, 0});
     std::vector<uint32_t> deg(nV, 0);
@@ -478,6 +480,11 @@ void classifyHighResMesh(const std::vector<Vec3>& verts, const std::vector<Index
     for (uint8_t c : triCls) ++cnt[c];
     std::printf("High-res tris by class: body=%zu belly=%zu nose=%zu eye=%zu pupil=%zu\n",
                 cnt[0], cnt[1], cnt[2], cnt[3], cnt[4]);
+
+    // Export high-res smooth normals & unsigned curvature for curvature-adaptive QEM + normal transfer!
+    outHiNormals.swap(normals);
+    outHiCurv.resize(nV);
+    for (size_t i = 0; i < nV; ++i) outHiCurv[i] = std::fabs(concSm[i]);
 }
 
 // 3. Symmetric 4x4 Quadric Matrix (Garland-Heckbert QEM)
@@ -526,9 +533,9 @@ struct SymMat4 {
     }
 };
 
-// Boundary- & Feature-Preserving QEM Decimation (750k verts -> targetTris!)
+// Curvature-Adaptive Boundary- & Feature-Preserving QEM Decimation (750k verts -> targetTris!)
 void decimateQEM(std::vector<Vec3>& verts, std::vector<IndexedTri>& tris, std::vector<uint8_t>& triCls,
-                 int targetTris) {
+                 const std::vector<float>& hiCurv, int targetTris) {
     const size_t nV = verts.size();
     const size_t nT = tris.size();
 
@@ -571,11 +578,15 @@ void decimateQEM(std::vector<Vec3>& verts, std::vector<IndexedTri>& tris, std::v
         Vec3 fn = (len > 1e-10f) ? (cr * (1.0f / len)) : Vec3{0, 1, 0};
         triN[ti] = fn;
         double d = -static_cast<double>(dot(fn, verts[t.a]));
-        // Weight slightly by triangle area + small constant so curved facial features stay ultra-detailed!
-        double w = 1.0;
-        if (triCls[ti] >= 2) w = 12.0; // extra detail for sculpted nose & eyes!
-        else if (verts[t.a].y > 0.25f && verts[t.a].z > 0.35f) w = 3.0; // face / snout region
-        else if (std::fabs(verts[t.a].x) > 0.14f && verts[t.a].y > -0.35f && verts[t.a].y < -0.08f && verts[t.a].z > 0.55f) w = 4.0; // paws/fingers!
+        // Curvature-adaptive quadric weighting: allocate denser polygons to high-curvature arcs
+        // (ear tips, snout curve, tail arc, fingers, toes, belly rim) and coarser polygons to flat zones!
+        double avgC = (static_cast<double>(hiCurv[t.a]) + hiCurv[t.b] + hiCurv[t.c]) * (1.0 / 3.0);
+        double w = 1.0 + std::min(16.0, avgC * 12000.0);
+        if (triCls[ti] >= 2) w *= 4.0; // extra detail for sculpted nose!
+        else if (verts[t.a].y > 0.25f && verts[t.a].z > 0.35f) w *= 1.8; // face / snout region
+        else if (std::fabs(verts[t.a].x) > 0.14f && verts[t.a].y > -0.35f && verts[t.a].y < -0.08f && verts[t.a].z > 0.55f) w *= 2.2; // paws/fingers!
+        else if (verts[t.a].y > 0.52f) w *= 2.0; // rounded ear silhouettes!
+        else if (verts[t.a].z < -0.35f) w *= 2.0; // smooth curved tail arc!
         Q[t.a].addPlane(fn.x, fn.y, fn.z, d, w);
         Q[t.b].addPlane(fn.x, fn.y, fn.z, d, w);
         Q[t.c].addPlane(fn.x, fn.y, fn.z, d, w);
@@ -1215,20 +1226,94 @@ int main(int argc, char** argv) {
     FaceCalib cal = calibrateFace(verts, tris);
     recenterForeheadEyes(verts, tris, cal);
     std::vector<uint8_t> vertCls, triCls;
-    classifyHighResMesh(verts, tris, cal, vertCls, triCls);
+    std::vector<Vec3> hiNormals;
+    std::vector<float> hiCurv;
+    classifyHighResMesh(verts, tris, cal, vertCls, triCls, hiNormals, hiCurv);
 
-    decimateQEM(verts, tris, triCls, targetTris);
+    // Keep lightweight high-res position + normal copy for true high-res normal transfer & chord compensation!
+    std::vector<Vec3> hiVerts = verts;
 
-    // Compute smooth area-weighted vertex normals across the welded decimated mesh
-    // (keeps lighting 100% seamless even after splitting paint-boundary vertices!)
-    std::vector<Vec3> normals(verts.size(), {0, 0, 0});
-    for (const auto& t : tris) {
+    decimateQEM(verts, tris, triCls, hiCurv, targetTris);
+
+    // Compute decimated low-poly smooth normals & 1-ring adjacency for chord-height arc compensation
+    std::vector<Vec3> lowNormals(verts.size(), {0, 0, 0});
+    std::vector<std::vector<uint32_t>> lowAdj(verts.size());
+    std::vector<uint8_t> lowClsMask(verts.size(), 0);
+    for (size_t ti = 0; ti < tris.size(); ++ti) {
+        const auto& t = tris[ti];
         Vec3 fn = cross(verts[t.b] - verts[t.a], verts[t.c] - verts[t.a]);
-        normals[t.a] = normals[t.a] + fn;
-        normals[t.b] = normals[t.b] + fn;
-        normals[t.c] = normals[t.c] + fn;
+        lowNormals[t.a] = lowNormals[t.a] + fn;
+        lowNormals[t.b] = lowNormals[t.b] + fn;
+        lowNormals[t.c] = lowNormals[t.c] + fn;
+        lowAdj[t.a].push_back(t.b); lowAdj[t.a].push_back(t.c);
+        lowAdj[t.b].push_back(t.a); lowAdj[t.b].push_back(t.c);
+        lowAdj[t.c].push_back(t.a); lowAdj[t.c].push_back(t.b);
+        uint8_t bit = static_cast<uint8_t>(1u << triCls[ti]);
+        lowClsMask[t.a] |= bit; lowClsMask[t.b] |= bit; lowClsMask[t.c] |= bit;
     }
-    for (Vec3& n : normals) n = normalize(n);
+    for (Vec3& n : lowNormals) n = normalize(n);
+
+    // Build fast 64x64x64 spatial hash of the 750k high-res sculpt for O(1) high-res normal transfer!
+    constexpr int G = 64;
+    const float gMin = -1.05f, gSpan = 2.10f, gInv = static_cast<float>(G) / gSpan;
+    auto cellId = [&](const Vec3& p) -> int {
+        int ix = clampi(static_cast<int>((p.x - gMin) * gInv), 0, G - 1);
+        int iy = clampi(static_cast<int>((p.y - gMin) * gInv), 0, G - 1);
+        int iz = clampi(static_cast<int>((p.z - gMin) * gInv), 0, G - 1);
+        return (iz * G + iy) * G + ix;
+    };
+    std::vector<uint32_t> cellCnt(G * G * G, 0);
+    for (const Vec3& p : hiVerts) ++cellCnt[cellId(p)];
+    std::vector<uint32_t> cellOff(G * G * G + 1, 0);
+    for (int c = 0; c < G * G * G; ++c) cellOff[c + 1] = cellOff[c] + cellCnt[c];
+    std::vector<uint32_t> cellPts(hiVerts.size());
+    std::vector<uint32_t> cellWp = cellOff;
+    for (uint32_t i = 0; i < hiVerts.size(); ++i) cellPts[cellWp[cellId(hiVerts[i])]++] = i;
+
+    std::vector<Vec3> normals(verts.size());
+    int compensatedVerts = 0;
+    for (size_t i = 0; i < verts.size(); ++i) {
+        const Vec3& p = verts[i];
+        int cx = clampi(static_cast<int>((p.x - gMin) * gInv), 0, G - 1);
+        int cy = clampi(static_cast<int>((p.y - gMin) * gInv), 0, G - 1);
+        int cz = clampi(static_cast<int>((p.z - gMin) * gInv), 0, G - 1);
+        float bestD2 = 1e9f;
+        Vec3 bestN = lowNormals[i];
+        for (int dz = -1; dz <= 1; ++dz) {
+            int nz = cz + dz; if (nz < 0 || nz >= G) continue;
+            for (int dy = -1; dy <= 1; ++dy) {
+                int ny = cy + dy; if (ny < 0 || ny >= G) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int nx = cx + dx; if (nx < 0 || nx >= G) continue;
+                    int cid = (nz * G + ny) * G + nx;
+                    for (uint32_t k = cellOff[cid]; k < cellOff[cid + 1]; ++k) {
+                        uint32_t hi = cellPts[k];
+                        Vec3 d = hiVerts[hi] - p;
+                        float d2 = dot(d, d);
+                        if (d2 < bestD2) { bestD2 = d2; bestN = hiNormals[hi]; }
+                    }
+                }
+            }
+        }
+        // High-res normal transfer (75% original 1.5M sculpt normal + 25% decimated normal -> zero polygon faceting!)
+        normals[i] = normalize(bestN * 0.75f + lowNormals[i] * 0.25f);
+
+        // Chord-height arc volume compensation: gently expand convex low-poly vertices outward along normal
+        // to offset polygon-chord shrinkage on rounded ear tips, tail curve, snout, paws & toes!
+        if (!lowAdj[i].empty() && __builtin_popcount(lowClsMask[i]) == 1) {
+            Vec3 avgNb = {0, 0, 0};
+            for (uint32_t nb : lowAdj[i]) avgNb = avgNb + verts[nb];
+            avgNb = avgNb * (1.0f / static_cast<float>(lowAdj[i].size()));
+            float chordSag = dot(p - avgNb, normals[i]);
+            if (chordSag > 0.0005f) {
+                float push = clampf(chordSag * 0.28f, 0.0f, 0.0055f);
+                verts[i] = p + normals[i] * push;
+                ++compensatedVerts;
+            }
+        }
+    }
+    std::printf("Applied 1.5M high-res normal transfer + chord-height arc compensation (%d convex verts)\n",
+                compensatedVerts);
 
     // Bake true 3D multi-view studio AO!
     std::vector<float> ao = bakeStudioAO(verts, normals, tris);
@@ -1308,7 +1393,7 @@ int main(int argc, char** argv) {
         Vec3 c = surfCenter - fwd * (R * 0.12f);
         Vec3 right = normalize(cross(Vec3{0, 1, 0}, fwd));
         Vec3 up = cross(fwd, right);
-        constexpr int kSeg = 16;
+        constexpr int kSeg = 20; // ultra-round 20-gon circular eye domes!
         constexpr float kZDepth = 0.62f; // sleek plush/vinyl button dome proportion
 
         auto pushEyeVert = [&](Vec3 pos, Vec3 n, uint8_t mat) -> uint32_t {

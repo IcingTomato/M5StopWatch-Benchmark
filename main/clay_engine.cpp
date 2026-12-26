@@ -130,6 +130,7 @@ static inline void IRAM_ATTR rasterGouraudHalf(
         if (sx1 > x1_lim) sx1 = x1_lim;
 
         if (sx0 <= sx1) {
+            const int n = sx1 - sx0 + 1;
             const int dx = sx0 - ref_x;
             int32_t zf = z_row + dx * dz_dx;
             int32_t lf = l_row + dx * dl_dx;
@@ -137,14 +138,28 @@ static inline void IRAM_ATTR rasterGouraudHalf(
             const int lx0 = sx0 - x0;
             uint16_t* zp = zb + ly * w + lx0;
             uint16_t* cp = dst_be + ly * dst_stride + lx0;
-            for (int n = sx1 - sx0 + 1; n > 0; --n, ++zp, ++cp) {
-                const uint16_t z = static_cast<uint16_t>(zf >> 14);
-                if (z < *zp) {
-                    *zp = z;
-                    *cp = pal[clampi(lf >> 16, 0, 255)];
+            const int l0 = lf >> 16;
+            const int l1 = (lf + (n - 1) * dl_dx) >> 16;
+            if (static_cast<unsigned>(l0 + 16) < 288u && static_cast<unsigned>(l1 + 16) < 288u) {
+                for (int k = n; k > 0; --k, ++zp, ++cp) {
+                    const uint16_t z = static_cast<uint16_t>(zf >> 14);
+                    if (z < *zp) {
+                        *zp = z;
+                        *cp = pal[lf >> 16];
+                    }
+                    zf += dz_dx;
+                    lf += dl_dx;
                 }
-                zf += dz_dx;
-                lf += dl_dx;
+            } else {
+                for (int k = n; k > 0; --k, ++zp, ++cp) {
+                    const uint16_t z = static_cast<uint16_t>(zf >> 14);
+                    if (z < *zp) {
+                        *zp = z;
+                        *cp = pal[clampi(lf >> 16, 0, 255)];
+                    }
+                    zf += dz_dx;
+                    lf += dl_dx;
+                }
             }
         }
         z_row += dz_dy;
@@ -165,11 +180,13 @@ bool ClayEngine::init() {
     };
 
     for (int i = 0; i < 2; ++i) {
-        zbuf_[i] = static_cast<uint16_t*>(alloc_int(272 * kStripH * sizeof(uint16_t)));
+        zbuf_[i] = static_cast<uint16_t*>(alloc_int(kMaxSubW * kStripH * sizeof(uint16_t)));
         const int half_cap = (dog_mesh::kTriCount / 2) + 64;
-        cull_[i].tri = static_cast<uint16_t*>(alloc_int(half_cap * sizeof(uint16_t)));
-        cull_[i].s0  = static_cast<uint8_t*>(alloc_int(half_cap));
-        cull_[i].s1  = static_cast<uint8_t*>(alloc_int(half_cap));
+        cull_[i].tri    = static_cast<uint16_t*>(alloc_int(half_cap * sizeof(uint16_t)));
+        cull_[i].s0     = static_cast<uint8_t*>(alloc_int(half_cap));
+        cull_[i].s1     = static_cast<uint8_t*>(alloc_int(half_cap));
+        cull_[i].min_x2 = static_cast<uint8_t*>(alloc_int(half_cap));
+        cull_[i].max_x2 = static_cast<uint8_t*>(alloc_int(half_cap));
     }
     sverts_ = static_cast<ScreenVert*>(alloc_int(dog_mesh::kVertCount * sizeof(ScreenVert)));
     bin_tri_ = static_cast<uint16_t*>(alloc_int(kMaxBinEntries * sizeof(uint16_t)));
@@ -182,27 +199,56 @@ bool ClayEngine::init() {
     if (sram_tris_)  std::memcpy(sram_tris_, dog_mesh::kTris, t_bytes);
     if (sram_verts_) std::memcpy(sram_verts_, dog_mesh::kVerts, v_bytes);
 
-    if (!zbuf_[0] || !zbuf_[1] || !sverts_ || !bin_tri_ || !cull_[0].tri || !cull_[1].tri) {
+    if (!zbuf_[0] || !zbuf_[1] || !sverts_ || !bin_tri_ || !cull_[0].tri || !cull_[1].tri
+        || !cull_[0].min_x2 || !cull_[1].min_x2 || !cull_[0].max_x2 || !cull_[1].max_x2) {
         ESP_LOGE(kTag, "Memory allocation failed");
         return false;
     }
 
     for (int i = 0; i < kNumStrips; ++i) {
+        strip_x0_[i] = 0;
+        strip_w_[i] = kScreenW;
+        strip_split_x_[i] = kScreenW / 2;
+        strip_sx2_[i] = static_cast<uint8_t>((kScreenW / 2) >> 1);
         const int y0 = i * kStripH;
         const int h = std::min(kStripH, kScreenH - y0);
         for (int y = y0; y < y0 + h && y < kScreenH; ++y) y_to_sub_[y] = static_cast<uint8_t>(i);
     }
 
     buildPalettes();
-    ESP_LOGI(kTag, "TurboV5-GOURAUD Benchmark ready: %d verts, %d tris, 2.5KB LUTs, sram=%d/%d, free_int=%u KB",
+    ESP_LOGI(kTag, "TurboV5.2-GOURAUD Benchmark ready: %d verts, %d tris, closed-loop 50/50 split + 2C bin, sram=%d/%d, free_int=%u KB",
              dog_mesh::kVertCount, dog_mesh::kTriCount,
              sram_verts_ ? 1 : 0, sram_tris_ ? 1 : 0,
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
     return true;
 }
 
+void ClayEngine::setStripBounds(int strip_idx, int x0, int w) {
+    if (strip_idx < 0 || strip_idx >= kNumStrips) return;
+    strip_x0_[strip_idx] = static_cast<int16_t>(x0);
+    strip_w_[strip_idx] = static_cast<int16_t>(w);
+    const int cx = (x0 + w / 2) & ~1;
+    strip_split_x_[strip_idx] = static_cast<int16_t>(cx);
+    strip_sx2_[strip_idx] = static_cast<uint8_t>(cx >> 1);
+}
+
+void IRAM_ATTR ClayEngine::updateStripSplit(int strip_idx, int32_t c0_us, int32_t c1_us) {
+    const int32_t diff = c1_us - c0_us; // positive => Core 1 (right) slower => move split RIGHT!
+    if (diff > -20 && diff < 20) return;
+    const int x0 = strip_x0_[strip_idx];
+    const int w  = strip_w_[strip_idx];
+    const int lo = (std::max(x0, x0 + w - kMaxSubW) + 1) & ~1;
+    const int hi = std::min(x0 + w, x0 + kMaxSubW) & ~1;
+    int step = clampi(diff / 18, -14, 14) & ~1;
+    if (step == 0) step = (diff > 0) ? 2 : -2;
+    int nx = clampi(static_cast<int>(strip_split_x_[strip_idx]) + step, lo, hi) & ~1;
+    if (nx < lo) nx = lo;
+    strip_split_x_[strip_idx] = static_cast<int16_t>(nx);
+    strip_sx2_[strip_idx] = static_cast<uint8_t>(nx >> 1);
+}
+
 void ClayEngine::buildPalettes() {
-    // Smooth 256-level warm-subsurface velvet Gouraud ramps matching our approved studio colors!
+    // Smooth 256-level warm-subsurface velvet Gouraud ramps + 16-entry guard pads on both ends!
     for (int i = 0; i < 256; ++i) {
         const float t = static_cast<float>(i) * (1.0f / 255.0f);
         // 0: Golden Yellow (deep warm orange-gold shadow -> vivid golden yellow -> sunny velvet rim!)
@@ -210,35 +256,41 @@ void ClayEngine::buildPalettes() {
             const float r = clampf(155.0f + 115.0f * std::pow(t, 0.55f), 0.0f, 255.0f);
             const float g = clampf(82.0f  + 156.0f * std::pow(t, 0.88f), 0.0f, 255.0f);
             const float b = clampf(4.0f   + 36.0f  * (t * t),            0.0f, 255.0f);
-            pal_[0][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+            pal_raw_[0][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
         }
         // 1: Velvet Matte Black Nose
         {
             const float r = clampf(12.0f + 42.0f * t, 0.0f, 255.0f);
             const float g = clampf(9.0f  + 30.0f * t, 0.0f, 255.0f);
             const float b = clampf(8.0f  + 28.0f * t, 0.0f, 255.0f);
-            pal_[1][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+            pal_raw_[1][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
         }
         // 2: Crisp Pure White 3D Eye Dome
         {
             const float r = clampf(198.0f + 57.0f * t, 0.0f, 255.0f);
             const float g = clampf(196.0f + 59.0f * t, 0.0f, 255.0f);
             const float b = clampf(196.0f + 59.0f * t, 0.0f, 255.0f);
-            pal_[2][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+            pal_raw_[2][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
         }
         // 3: Pure Solid Matte Black Pupil (ZERO white catchlight!)
         {
             const float r = clampf(12.0f + 16.0f * t, 0.0f, 255.0f);
             const float g = clampf(11.0f + 15.0f * t, 0.0f, 255.0f);
             const float b = clampf(12.0f + 16.0f * t, 0.0f, 255.0f);
-            pal_[3][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+            pal_raw_[3][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
         }
         // 4: Warm Buttercream Belly Oval
         {
             const float r = clampf(184.0f + 74.0f  * std::pow(t, 0.60f), 0.0f, 255.0f);
             const float g = clampf(152.0f + 102.0f * std::pow(t, 0.80f), 0.0f, 255.0f);
             const float b = clampf(72.0f  + 118.0f * std::pow(t, 1.05f), 0.0f, 255.0f);
-            pal_[4][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+            pal_raw_[4][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+        }
+    }
+    for (int m = 0; m < 5; ++m) {
+        for (int g = 0; g < 16; ++g) {
+            pal_raw_[m][g] = pal_raw_[m][16];
+            pal_raw_[m][272 + g] = pal_raw_[m][271];
         }
     }
 }
@@ -284,10 +336,12 @@ void ClayEngine::beginPrepare(const AnimState& anim) {
     const Vec3 fillO = invRot(norm3({ 0.65f, -0.10f, 0.55f}));
     const Vec3 viewO = invRot({0.0f, 0.0f, 1.0f});
 
-    const float ns = 1.0f / 127.0f;
-    xf_.lk_x = keyO.x  * ns; xf_.lk_y = keyO.y  * ns; xf_.lk_z = keyO.z  * ns;
-    xf_.lf_x = fillO.x * ns; xf_.lf_y = fillO.y * ns; xf_.lf_z = fillO.z * ns;
-    xf_.lv_x = viewO.x * ns; xf_.lv_y = viewO.y * ns; xf_.lv_z = viewO.z * ns;
+    const float nsk = 0.52f / 127.0f;
+    const float nsf = 0.50f / 127.0f;
+    const float nsv = 1.00f / 127.0f;
+    xf_.lk_x = keyO.x  * nsk; xf_.lk_y = keyO.y  * nsk; xf_.lk_z = keyO.z  * nsk;
+    xf_.lf_x = fillO.x * nsf; xf_.lf_y = fillO.y * nsf; xf_.lf_z = fillO.z * nsf;
+    xf_.lv_x = viewO.x * nsv; xf_.lv_y = viewO.y * nsv; xf_.lv_z = viewO.z * nsv;
 }
 
 void IRAM_ATTR ClayEngine::transformVertsRange(int start_idx, int end_idx) {
@@ -313,15 +367,15 @@ void IRAM_ATTR ClayEngine::transformVertsRange(int start_idx, int end_idx) {
         const float nx = static_cast<float>(v.nx);
         const float ny = static_cast<float>(v.ny);
         const float nz = static_cast<float>(v.nz);
-        const float ndl = clampf((nx * xf.lk_x + ny * xf.lk_y + nz * xf.lk_z) * 0.52f + 0.52f, 0.0f, 1.0f);
-        const float fill = clampf((nx * xf.lf_x + ny * xf.lf_y + nz * xf.lf_z) * 0.5f + 0.5f, 0.0f, 1.0f);
-        const float ndv = clampf(nx * xf.lv_x + ny * xf.lv_y + nz * xf.lv_z, 0.0f, 1.0f);
-        const float rim = (1.0f - ndv) * (1.0f - ndv);
+        const float ndl  = clampf(nx * xf.lk_x + ny * xf.lk_y + nz * xf.lk_z + 0.52f, 0.0f, 1.0f);
+        const float fill = clampf(nx * xf.lf_x + ny * xf.lf_y + nz * xf.lf_z + 0.50f, 0.0f, 1.0f);
+        const float ndv  = clampf(nx * xf.lv_x + ny * xf.lv_y + nz * xf.lv_z, 0.0f, 1.0f);
+        const float rim  = (1.0f - ndv) * (1.0f - ndv);
 
         // Combine key + soft fill + velvety rim + baked studio AO [0.58..1.0] into smooth 0..255 index!
-        const float ao = 0.58f + static_cast<float>(v.ao) * (0.42f / 255.0f);
-        float lum = (ndl * ndl * 0.62f + ndl * 0.24f + fill * 0.08f + rim * 0.16f) * ao;
-        const int lit = clampi(static_cast<int>(lum * 255.0f + 0.5f), 0, 255);
+        const float ao255 = 147.9f + static_cast<float>(v.ao) * 0.42f;
+        const float lum255 = (ndl * ndl * 0.62f + ndl * 0.24f + fill * 0.08f + rim * 0.16f) * ao255;
+        const int lit = clampi(static_cast<int>(lum255 + 0.5f), 0, 255);
         const float zn = clampf((z_cam - 1.5f) * (30000.0f / 4.0f), 0.0f, 30000.0f);
 
         ScreenVert& sv = sv_arr[i];
@@ -333,37 +387,28 @@ void IRAM_ATTR ClayEngine::transformVertsRange(int start_idx, int end_idx) {
     }
 }
 
-void IRAM_ATTR ClayEngine::computeDynamicSplitX() {
-    const ScreenVert* const sv = sverts_;
-    float sum_x = 0.0f;
-    int cnt = 0;
-    for (int i = 0; i < dog_mesh::kVertCount; i += 4) {
-        sum_x += sv[i].sx;
-        ++cnt;
-    }
-    const int cx = (cnt > 0) ? static_cast<int>(sum_x / static_cast<float>(cnt) + 0.5f) : (kScreenW / 2);
-    split_x_ = clampi(cx, 196, 272) & ~1;
-}
-
-void IRAM_ATTR ClayEngine::cullTrianglesRange(int worker_id, int start_tri, int end_tri) {
+void IRAM_ATTR ClayEngine::cullTrianglesInterleaved(int worker_id) {
     CullBuf& cb = cull_[worker_id & 1];
     std::memset(cb.cnt, 0, sizeof(cb.cnt));
-    for (int s = 0; s < kNumSubStrips; ++s) {
-        cb.min_x[s] = kScreenW;
-        cb.max_x[s] = -1;
+    for (int t = 0; t < kNumSubStrips; ++t) {
+        cb.min_x[t] = kScreenW;
+        cb.max_x[t] = -1;
     }
 
-    const int sx_mid = split_x_;
     const ScreenVert* const sv = sverts_;
     const dog_mesh::TriIdx* const kt = sram_tris_
         ? static_cast<const dog_mesh::TriIdx*>(sram_tris_) : dog_mesh::kTris;
     const uint8_t* const y2s = y_to_sub_;
+    const uint8_t* const sx2 = strip_sx2_;
+    const int16_t* const sx_arr = strip_split_x_;
     uint16_t* const out_tri = cb.tri;
     uint8_t* const out_s0 = cb.s0;
     uint8_t* const out_s1 = cb.s1;
+    uint8_t* const out_mn2 = cb.min_x2;
+    uint8_t* const out_mx2 = cb.max_x2;
     int n_vis = 0;
 
-    for (int ti = start_tri; ti < end_tri; ++ti) {
+    for (int ti = (worker_id & 1); ti < dog_mesh::kTriCount; ti += 2) {
         const dog_mesh::TriIdx t = kt[ti];
         const ScreenVert& v0 = sv[t.a];
         const ScreenVert& v1 = sv[t.b];
@@ -385,31 +430,35 @@ void IRAM_ATTR ClayEngine::cullTrianglesRange(int worker_id, int start_tri, int 
         float fmin_x = v0.sx, fmax_x = v0.sx;
         if (v1.sx < fmin_x) fmin_x = v1.sx; else if (v1.sx > fmax_x) fmax_x = v1.sx;
         if (v2.sx < fmin_x) fmin_x = v2.sx; else if (v2.sx > fmax_x) fmax_x = v2.sx;
+        if (fmax_x < 0.0f || fmin_x >= static_cast<float>(kScreenW)) continue;
         const int16_t min_x = static_cast<int16_t>(clampi(static_cast<int>(fmin_x) - 1, 0, kScreenW - 1));
         const int16_t max_x = static_cast<int16_t>(clampi(static_cast<int>(fmax_x) + 1, 0, kScreenW - 1));
+        const uint8_t mn2 = static_cast<uint8_t>(min_x >> 1);
+        const uint8_t mx2 = static_cast<uint8_t>(max_x >> 1);
 
         const uint8_t strip0 = y2s[min_y];
         const uint8_t strip1 = y2s[max_y];
-        const uint8_t lr_mask = static_cast<uint8_t>((min_x < sx_mid ? 1u : 0u) |
-                                                     (max_x >= sx_mid ? 2u : 0u));
         out_tri[n_vis] = static_cast<uint16_t>(ti);
-        out_s0[n_vis] = static_cast<uint8_t>((strip0 << 2) | lr_mask);
-        out_s1[n_vis] = strip1;
+        out_s0[n_vis]  = strip0;
+        out_s1[n_vis]  = strip1;
+        out_mn2[n_vis] = mn2;
+        out_mx2[n_vis] = mx2;
         ++n_vis;
-        if (lr_mask & 1u) {
-            const int16_t r_lim = std::min<int16_t>(max_x, static_cast<int16_t>(sx_mid - 1));
-            for (int s = strip0; s <= strip1; ++s) {
+
+        for (int s = strip0; s <= strip1; ++s) {
+            const uint8_t mid2 = sx2[s];
+            const int16_t mid_x = sx_arr[s];
+            if (mn2 < mid2) {
                 const int tid = s * 2;
                 ++cb.cnt[tid];
                 if (min_x < cb.min_x[tid]) cb.min_x[tid] = min_x;
+                const int16_t r_lim = std::min<int16_t>(max_x, static_cast<int16_t>(mid_x - 1));
                 if (r_lim > cb.max_x[tid]) cb.max_x[tid] = r_lim;
             }
-        }
-        if (lr_mask & 2u) {
-            const int16_t l_lim = std::max<int16_t>(min_x, static_cast<int16_t>(sx_mid));
-            for (int s = strip0; s <= strip1; ++s) {
+            if (mx2 >= mid2) {
                 const int tid = s * 2 + 1;
                 ++cb.cnt[tid];
+                const int16_t l_lim = std::max<int16_t>(min_x, mid_x);
                 if (l_lim < cb.min_x[tid]) cb.min_x[tid] = l_lim;
                 if (max_x > cb.max_x[tid]) cb.max_x[tid] = max_x;
             }
@@ -418,43 +467,54 @@ void IRAM_ATTR ClayEngine::cullTrianglesRange(int worker_id, int start_tri, int 
     cb.n_vis = n_vis;
 }
 
-void IRAM_ATTR ClayEngine::finishBinning(RenderStats& out_stats) {
+void IRAM_ATTR ClayEngine::prepareBinOffsets(RenderStats& out_stats) {
     int total = 0;
-    int write_pos[kNumSubStrips];
-    for (int s = 0; s < kNumSubStrips; ++s) {
-        bin_offset_[s] = total;
-        write_pos[s] = total;
-        total += cull_[0].cnt[s] + cull_[1].cnt[s];
-        sub_min_x_[s] = std::min(cull_[0].min_x[s], cull_[1].min_x[s]);
-        sub_max_x_[s] = std::max(cull_[0].max_x[s], cull_[1].max_x[s]);
+    for (int t = 0; t < kNumSubStrips; ++t) {
+        bin_offset_[t] = total;
+        cull_[0].write_pos[t] = total;
+        cull_[1].write_pos[t] = total + cull_[0].cnt[t];
+        total += cull_[0].cnt[t] + cull_[1].cnt[t];
+        sub_min_x_[t] = std::min(cull_[0].min_x[t], cull_[1].min_x[t]);
+        sub_max_x_[t] = std::max(cull_[0].max_x[t], cull_[1].max_x[t]);
     }
     bin_offset_[kNumSubStrips] = total;
+    out_stats.visible_tris = cull_[0].n_vis + cull_[1].n_vis;
+    out_stats.binned_entries = total;
+}
 
+void IRAM_ATTR ClayEngine::scatterBinsWorker(int worker_id) {
+    CullBuf& cb = cull_[worker_id & 1];
+    const int nv = cb.n_vis;
+    const uint16_t* const ta = cb.tri;
+    const uint8_t* const s0a = cb.s0;
+    const uint8_t* const s1a = cb.s1;
+    const uint8_t* const mn2a = cb.min_x2;
+    const uint8_t* const mx2a = cb.max_x2;
+    const uint8_t* const sx2 = strip_sx2_;
+    int* const wp = cb.write_pos;
     uint16_t* const bt = bin_tri_;
-    for (int w = 0; w < 2; ++w) {
-        const CullBuf& cb = cull_[w];
-        for (int i = 0; i < cb.n_vis; ++i) {
-            const uint16_t ti = cb.tri[i];
-            const int strip0 = cb.s0[i] >> 2;
-            const int lr_mask = cb.s0[i] & 3;
-            const int strip1 = cb.s1[i];
-            if (lr_mask & 1) {
-                for (int s = strip0; s <= strip1; ++s) {
-                    const int tid = s * 2;
-                    if (write_pos[tid] < kMaxBinEntries) bt[write_pos[tid]++] = ti;
-                }
+
+    for (int i = 0; i < nv; ++i) {
+        const uint16_t ti = ta[i];
+        const int st0 = s0a[i];
+        const int st1 = s1a[i];
+        const uint8_t mn2 = mn2a[i];
+        const uint8_t mx2 = mx2a[i];
+        for (int s = st0; s <= st1; ++s) {
+            const uint8_t mid2 = sx2[s];
+            if (mn2 < mid2) {
+                const int tid = s * 2;
+                if (wp[tid] < kMaxBinEntries) bt[wp[tid]++] = ti;
             }
-            if (lr_mask & 2) {
-                for (int s = strip0; s <= strip1; ++s) {
-                    const int tid = s * 2 + 1;
-                    if (write_pos[tid] < kMaxBinEntries) bt[write_pos[tid]++] = ti;
-                }
+            if (mx2 >= mid2) {
+                const int tid = s * 2 + 1;
+                if (wp[tid] < kMaxBinEntries) bt[wp[tid]++] = ti;
             }
         }
     }
+}
 
-    out_stats.visible_tris = cull_[0].n_vis + cull_[1].n_vis;
-    out_stats.binned_entries = total;
+void IRAM_ATTR ClayEngine::finishPrepareTiming(RenderStats& out_stats) const {
     out_stats.prep_us = static_cast<uint32_t>(esp_timer_get_time() - xf_.t_start_us);
 }
 
@@ -511,6 +571,11 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
         const float dy02 = p2->sy - p0->sy;
         if (dy02 < 1e-4f) continue;
 
+        // Early 0-scanline & X-bounds reject BEFORE any FPU division or gradient setup!
+        const int y_top_s = std::max(y0, fast_ceil_m05(p0->sy));
+        const int y_bot_e = std::min(y1_lim, fast_ceil_m05(p2->sy) - 1);
+        if (y_top_s > y_bot_e) continue;
+
         float min_xf = va.sx, max_xf = va.sx;
         if (vb.sx < min_xf) min_xf = vb.sx; else if (vb.sx > max_xf) max_xf = vb.sx;
         if (vc.sx < min_xf) min_xf = vc.sx; else if (vc.sx > max_xf) max_xf = vc.sx;
@@ -541,15 +606,13 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
         const int32_t dl_dx = static_cast<int32_t>(dl_dx_f * 65536.0f);
         const int32_t dl_dy = static_cast<int32_t>(dl_dy_f * 65536.0f);
 
-        const uint16_t* const pal = pal_[va.mat < 5 ? va.mat : 0];
+        const uint16_t* const pal = &pal_raw_[va.mat < 5 ? va.mat : 0][16];
 
         const float dx02 = (p2->sx - p0->sx) / dy02;
         const float x_mid = p0->sx + (p1->sy - p0->sy) * dx02;
         const bool long_is_left = (x_mid < p1->sx);
 
-        const int y_top_s = std::max(y0, fast_ceil_m05(p0->sy));
         const int y_mid_i = fast_ceil_m05(p1->sy);
-        const int y_bot_e = std::min(y1_lim, fast_ceil_m05(p2->sy) - 1);
         const int ref_x = std::max(x0, static_cast<int>(min_xf));
 
         const int y_top_e = std::min(y1_lim, y_mid_i - 1);

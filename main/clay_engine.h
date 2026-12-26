@@ -12,7 +12,7 @@ struct AnimState {
 struct FrameOverlay {
     bool show_hud = true;
     char title_text[28] = "SANKUAI MOUSE";
-    char sub_text[28] = "2088 TRIS  TE:OFF";
+    char sub_text[28] = "2700 TRIS  TE:OFF";
     char fps_text[24] = "";
 };
 
@@ -26,17 +26,24 @@ struct RenderStats {
 
 class ClayEngine {
 public:
-    static constexpr int kNumSubStrips = 28; // 14 CO5300 strips x 2 dynamic L/R halves
+    static constexpr int kNumStrips = 14;
+    static constexpr int kNumSubStrips = 28; // 14 CO5300 strips x 2 per-strip closed-loop L/R halves
+    static constexpr int kMaxSubW = 304;     // allows split_x in [164..304] even on 468px equator strip!
 
     bool init();
+    void setStripBounds(int strip_idx, int x0, int w);
 
-    // Dual-core parallel frame preparation (rigid 9-FMA vertex transform + Gouraud lighting + parallel cull!)
+    // 100% Dual-core parallel frame preparation (transform -> cull -> 28-op offset -> parallel scatter!)
     void beginPrepare(const AnimState& anim);
     void transformVertsRange(int start_idx, int end_idx);
-    void computeDynamicSplitX();
-    int splitX() const { return split_x_; }
-    void cullTrianglesRange(int worker_id, int start_tri, int end_tri);
-    void finishBinning(RenderStats& out_stats);
+    void cullTrianglesInterleaved(int worker_id);
+    void prepareBinOffsets(RenderStats& out_stats);
+    void scatterBinsWorker(int worker_id);
+    void finishPrepareTiming(RenderStats& out_stats) const;
+
+    // Closed-loop per-strip load balancer: shifts split_x_[s] toward exact 50/50 Core0/Core1 timing!
+    void updateStripSplit(int strip_idx, int32_t c0_us, int32_t c1_us);
+    int stripSplitX(int strip_idx) const { return strip_split_x_[strip_idx]; }
     int vertCount() const;
     int triCount() const;
 
@@ -47,16 +54,16 @@ public:
 private:
     void buildPalettes();
 
-    // 5 x 256-entry pre-swapped big-endian RGB565 smooth velvet Gouraud LUTs (only 2.5 KB total in SRAM!)
+    // 5 x (16+256+16) guarded pre-swapped RGB565 velvet Gouraud LUTs (2.8 KB in SRAM, zero inner-loop clamp!)
     // 0=Golden Yellow, 1=Velvet Black Nose, 2=White Eye, 3=Solid Black Pupil, 4=Buttercream Belly
-    uint16_t pal_[5][256] = {};
+    uint16_t pal_raw_[5][288] = {};
     uint8_t y_to_sub_[466] = {};
 
     // Mesh copies resident 100% in Internal SRAM (zero Flash cache misses!)
     void* sram_verts_ = nullptr;
     void* sram_tris_ = nullptr;
 
-    // Per-core 16-bit strip Z-buffers (internal SRAM, 272 x 34 x 2 = 18.5 KB each).
+    // Per-core 16-bit strip Z-buffers (internal SRAM, 304 x 34 x 2 = 20.6 KB each).
     uint16_t* zbuf_[2] = {nullptr, nullptr};
 
     struct ScreenVert {
@@ -79,8 +86,11 @@ private:
         uint16_t* tri = nullptr;
         uint8_t* s0 = nullptr;
         uint8_t* s1 = nullptr;
+        uint8_t* min_x2 = nullptr;
+        uint8_t* max_x2 = nullptr;
         int n_vis = 0;
         int cnt[kNumSubStrips] = {};
+        int write_pos[kNumSubStrips] = {};
         int16_t min_x[kNumSubStrips] = {};
         int16_t max_x[kNumSubStrips] = {};
     } cull_[2];
@@ -90,14 +100,17 @@ private:
         float m00, m01, m02;
         float m10, m11, m12, ty;
         float m20, m21, m22, tz;
-        // Pre-rotated object-space key/fill/view lighting vectors (1 dot product per vertex!)
+        // Pre-rotated & pre-scaled object-space key/fill/view lighting vectors
         float lk_x, lk_y, lk_z;
         float lf_x, lf_y, lf_z;
         float lv_x, lv_y, lv_z;
         int64_t t_start_us;
     } xf_{};
 
-    int split_x_ = 234;
+    int16_t strip_x0_[kNumStrips] = {};
+    int16_t strip_w_[kNumStrips] = {};
+    int16_t strip_split_x_[kNumStrips] = {};
+    uint8_t strip_sx2_[kNumStrips] = {};
 };
 
 } // namespace clay3d
