@@ -12,7 +12,7 @@ constexpr int kOffsetX  = 6;
 constexpr int kOffsetY  = 0;
 constexpr int kStripH   = 34;
 constexpr int kNumStrips = (kScreenH + kStripH - 1) / kStripH; // 14 (468*34*2 = 31824 B <= 32764 B HW limit)
-constexpr int kRingSlots = 3; // 3 x 31.8 KB = full CPU/DMA overlap, +31.8 KB free internal SRAM for clock cache & audio!
+constexpr int kRingSlots = 4; // 4 x 31.8 KB internal DMA ring = zero bus stalls at 95-100+ FPS!
 
 struct StripGeom {
     int16_t y0;

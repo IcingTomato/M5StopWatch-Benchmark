@@ -20,8 +20,6 @@ constexpr int kScreenH = raw_hw::kScreenH; // 466
 constexpr int kStripH = raw_hw::kStripH;   // 34
 constexpr int kNumStrips = raw_hw::kNumStrips; // 14
 constexpr int kMaxBinEntries = 4608;
-constexpr int kMatSize = 32;
-constexpr int kAoLevels = 8;
 
 struct Vec3 { float x, y, z; };
 
@@ -39,7 +37,6 @@ static inline Vec3 norm3(Vec3 v) {
     const float inv = 1.0f / std::sqrt(l2);
     return {v.x * inv, v.y * inv, v.z * inv};
 }
-static inline float dot3(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
 static inline uint16_t pack565(int r, int g, int b) {
     r = clampi(r, 0, 255);
@@ -57,6 +54,7 @@ struct Glyph5x7 { char ch; uint8_t col[5]; };
 constexpr Glyph5x7 kFont5x7[] = {
     {' ', {0x00,0x00,0x00,0x00,0x00}},
     {'.', {0x00,0x60,0x60,0x00,0x00}},
+    {':', {0x00,0x36,0x36,0x00,0x00}},
     {'-', {0x08,0x08,0x08,0x08,0x08}},
     {'/', {0x20,0x10,0x08,0x04,0x02}},
     {'|', {0x00,0x00,0x7F,0x00,0x00}},
@@ -79,6 +77,7 @@ constexpr Glyph5x7 kFont5x7[] = {
     {'G', {0x3E,0x41,0x49,0x49,0x7A}},
     {'H', {0x7F,0x08,0x08,0x08,0x7F}},
     {'I', {0x00,0x41,0x7F,0x41,0x00}},
+    {'K', {0x7F,0x08,0x14,0x22,0x41}},
     {'L', {0x7F,0x40,0x40,0x40,0x40}},
     {'M', {0x7F,0x02,0x0C,0x02,0x7F}},
     {'N', {0x7F,0x04,0x08,0x10,0x7F}},
@@ -88,7 +87,9 @@ constexpr Glyph5x7 kFont5x7[] = {
     {'S', {0x46,0x49,0x49,0x49,0x31}},
     {'T', {0x01,0x01,0x7F,0x01,0x01}},
     {'U', {0x3F,0x40,0x40,0x40,0x3F}},
+    {'V', {0x1F,0x20,0x40,0x20,0x1F}},
     {'W', {0x3F,0x40,0x38,0x40,0x3F}},
+    {'X', {0x63,0x14,0x08,0x14,0x63}},
     {'Y', {0x07,0x08,0x70,0x08,0x07}},
     {'Z', {0x61,0x51,0x49,0x45,0x43}},
 };
@@ -101,10 +102,55 @@ const uint8_t* find_glyph(char c) {
     return kFont5x7[0].col;
 }
 
-constexpr uint16_t kHeartMask[8] = {
-    0b011000110, 0b111101111, 0b111111111, 0b111111111,
-    0b011111110, 0b001111100, 0b000111000, 0b000010000,
-};
+// Ultra-lean constant-slope 1D Gouraud span rasterizer (ONLY z + lit -> ~10 cycles/px, 100% IRAM!)
+static inline void IRAM_ATTR rasterGouraudHalf(
+    int ys, int ye, int x0, int y0, int x1_lim, int w, int dst_stride, int ref_x,
+    float xL_start, float dxL, float xR_start, float dxR,
+    float va_sx, float va_sy, float va_z, float va_l,
+    float dz_dx_f, float dz_dy_f, float dl_dx_f, float dl_dy_f,
+    int32_t dz_dx, int32_t dz_dy, int32_t dl_dx, int32_t dl_dy,
+    const uint16_t* pal, uint16_t* zb, uint16_t* dst_be)
+{
+    int32_t xLf = static_cast<int32_t>(xL_start * 65536.0f);
+    int32_t xRf = static_cast<int32_t>(xR_start * 65536.0f);
+    const int32_t dxLf = static_cast<int32_t>(dxL * 65536.0f);
+    const int32_t dxRf = static_cast<int32_t>(dxR * 65536.0f);
+
+    const float rx_rel = (static_cast<float>(ref_x) + 0.5f) - va_sx;
+    const float ry_rel = (static_cast<float>(ys) + 0.5f) - va_sy;
+    int32_t z_row = static_cast<int32_t>((va_z + dz_dx_f * rx_rel + dz_dy_f * ry_rel) * 16384.0f);
+    int32_t l_row = static_cast<int32_t>((va_l + dl_dx_f * rx_rel + dl_dy_f * ry_rel) * 65536.0f);
+
+    for (int y = ys; y <= ye; ++y) {
+        int sx0 = (xLf + 0x7FFF) >> 16;
+        int sx1 = ((xRf + 0x7FFF) >> 16) - 1;
+        xLf += dxLf;
+        xRf += dxRf;
+        if (sx0 < x0) sx0 = x0;
+        if (sx1 > x1_lim) sx1 = x1_lim;
+
+        if (sx0 <= sx1) {
+            const int dx = sx0 - ref_x;
+            int32_t zf = z_row + dx * dz_dx;
+            int32_t lf = l_row + dx * dl_dx;
+            const int ly = y - y0;
+            const int lx0 = sx0 - x0;
+            uint16_t* zp = zb + ly * w + lx0;
+            uint16_t* cp = dst_be + ly * dst_stride + lx0;
+            for (int n = sx1 - sx0 + 1; n > 0; --n, ++zp, ++cp) {
+                const uint16_t z = static_cast<uint16_t>(zf >> 14);
+                if (z < *zp) {
+                    *zp = z;
+                    *cp = pal[clampi(lf >> 16, 0, 255)];
+                }
+                zf += dz_dx;
+                lf += dl_dx;
+            }
+        }
+        z_row += dz_dy;
+        l_row += dl_dy;
+    }
+}
 
 } // namespace
 
@@ -118,16 +164,7 @@ bool ClayEngine::init() {
         return p;
     };
 
-    const size_t mc1_bytes = kMatSize * kMatSize * sizeof(uint16_t);
-    const size_t mc8_bytes = kAoLevels * mc1_bytes;
-    mat_yellow_ = static_cast<uint16_t*>(alloc_int(mc8_bytes));
-    mat_cream_  = static_cast<uint16_t*>(alloc_int(mc8_bytes));
-    mat_nose_   = static_cast<uint16_t*>(alloc_int(mc1_bytes));
-    mat_eye_    = static_cast<uint16_t*>(alloc_int(mc1_bytes));
-    mat_pupil_  = static_cast<uint16_t*>(alloc_int(mc1_bytes));
-
     for (int i = 0; i < 2; ++i) {
-        // Dynamic L/R split in [196..272]: max half width = 272 px x 34 px (18.5 KB!)
         zbuf_[i] = static_cast<uint16_t*>(alloc_int(272 * kStripH * sizeof(uint16_t)));
         const int half_cap = (dog_mesh::kTriCount / 2) + 64;
         cull_[i].tri = static_cast<uint16_t*>(alloc_int(half_cap * sizeof(uint16_t)));
@@ -145,9 +182,7 @@ bool ClayEngine::init() {
     if (sram_tris_)  std::memcpy(sram_tris_, dog_mesh::kTris, t_bytes);
     if (sram_verts_) std::memcpy(sram_verts_, dog_mesh::kVerts, v_bytes);
 
-    if (!mat_yellow_ || !mat_cream_ || !mat_nose_ || !mat_eye_ || !mat_pupil_ ||
-        !zbuf_[0] || !zbuf_[1] || !sverts_ || !bin_tri_ ||
-        !cull_[0].tri || !cull_[1].tri) {
+    if (!zbuf_[0] || !zbuf_[1] || !sverts_ || !bin_tri_ || !cull_[0].tri || !cull_[1].tri) {
         ESP_LOGE(kTag, "Memory allocation failed");
         return false;
     }
@@ -158,76 +193,52 @@ bool ClayEngine::init() {
         for (int y = y0; y < y0 + h && y < kScreenH; ++y) y_to_sub_[y] = static_cast<uint8_t>(i);
     }
 
-    buildMatcaps();
-    ESP_LOGI(kTag, "TurboV4-ULTRA ClayEngine ready: %d verts, %d tris, L/R-sym tiles, sram=%d/%d, free_int=%u KB",
+    buildPalettes();
+    ESP_LOGI(kTag, "TurboV5-GOURAUD Benchmark ready: %d verts, %d tris, 2.5KB LUTs, sram=%d/%d, free_int=%u KB",
              dog_mesh::kVertCount, dog_mesh::kTriCount,
              sram_verts_ ? 1 : 0, sram_tris_ ? 1 : 0,
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
     return true;
 }
 
-void ClayEngine::buildMatcaps() {
-    const Vec3 keyDir = norm3({-0.38f, 0.62f, 0.68f});
-    const Vec3 fillDir = norm3({0.65f, -0.10f, 0.55f});
-    const Vec3 viewDir = {0.0f, 0.0f, 1.0f};
-    const Vec3 hKey = norm3({keyDir.x + viewDir.x, keyDir.y + viewDir.y, keyDir.z + viewDir.z});
-
-    // Pre-swapped 64-level warm floor spotlight glow on pure AMOLED #000000 black (zero pack565 per pixel!)
-    for (int i = 0; i < 64; ++i) {
-        const int g = i * 4;
-        const int glow = (g * g) >> 11;
-        spot_glow_be_[i] = bswap16(pack565(glow * 2, (glow * 3) >> 1, glow >> 1));
-    }
-
-    for (int vy = 0; vy < kMatSize; ++vy) {
-        const float ny = 1.0f - (vy + 0.5f) * (2.0f / kMatSize);
-        for (int vx = 0; vx < kMatSize; ++vx) {
-            const float nx = (vx + 0.5f) * (2.0f / kMatSize) - 1.0f;
-            float r2 = nx * nx + ny * ny;
-            float nz = (r2 < 0.999f) ? std::sqrt(1.0f - r2) : 0.0f;
-            Vec3 n = norm3({nx, ny, nz});
-
-            float hl = clampf(dot3(n, keyDir) * 0.52f + 0.54f, 0.0f, 1.0f);
-            hl = hl * hl * 0.85f + hl * 0.15f;
-            const float fill = clampf(dot3(n, fillDir) * 0.5f + 0.5f, 0.0f, 1.0f);
-            const float fres = std::pow(clampf(1.0f - std::max(0.0f, n.z), 0.0f, 1.0f), 2.3f);
-            const float spec = std::pow(std::max(0.0f, dot3(n, hKey)), 10.0f);
-            const int idx = vy * kMatSize + vx;
-
-            const float lr = clampf(0.86f + 0.15f * hl + 0.10f * fres, 0.0f, 1.18f);
-            const float lg = clampf(0.72f + 0.30f * hl + 0.05f * fill + 0.08f * fres, 0.0f, 1.18f);
-            const float lb = clampf(0.54f + 0.48f * hl + 0.08f * fres, 0.0f, 1.18f);
-
-            for (int al = 0; al < kAoLevels; ++al) {
-                const float a = 0.48f + (static_cast<float>(al) / (kAoLevels - 1)) * 0.52f;
-                const float aoR = 0.74f + 0.26f * a;
-                const float aoG = 0.62f + 0.38f * a;
-                const float aoB = 0.52f + 0.48f * a;
-                mat_yellow_[(al << 10) | idx] = bswap16(pack565(
-                    static_cast<int>(255.0f * aoR * lr + 0.5f),
-                    static_cast<int>(210.0f * aoG * lg + 0.5f),
-                    static_cast<int>(16.0f  * aoB * lb + 0.5f)));
-
-                const float cR = 0.80f + 0.20f * a;
-                const float cG = 0.74f + 0.26f * a;
-                const float cB = 0.64f + 0.36f * a;
-                mat_cream_[(al << 10) | idx] = bswap16(pack565(
-                    static_cast<int>(255.0f * cR * lr + 0.5f),
-                    static_cast<int>(244.0f * cG * lg + 0.5f),
-                    static_cast<int>(164.0f * cB * lb + 0.5f)));
-            }
-            mat_nose_[idx] = bswap16(pack565(
-                static_cast<int>(16.0f + 22.0f * hl + spec * 14.0f + 14.0f * fres),
-                static_cast<int>(11.0f + 15.0f * hl + spec * 14.0f + 10.0f * fres),
-                static_cast<int>(10.0f + 14.0f * hl + spec * 14.0f + 10.0f * fres)));
-            mat_eye_[idx] = bswap16(pack565(
-                static_cast<int>(234.0f + 21.0f * hl),
-                static_cast<int>(232.0f + 23.0f * hl),
-                static_cast<int>(230.0f + 25.0f * hl)));
-            mat_pupil_[idx] = bswap16(pack565(
-                static_cast<int>(15.0f + 16.0f * hl),
-                static_cast<int>(14.0f + 14.0f * hl),
-                static_cast<int>(15.0f + 15.0f * hl)));
+void ClayEngine::buildPalettes() {
+    // Smooth 256-level warm-subsurface velvet Gouraud ramps matching our approved studio colors!
+    for (int i = 0; i < 256; ++i) {
+        const float t = static_cast<float>(i) * (1.0f / 255.0f);
+        // 0: Golden Yellow (deep warm orange-gold shadow -> vivid golden yellow -> sunny velvet rim!)
+        {
+            const float r = clampf(155.0f + 115.0f * std::pow(t, 0.55f), 0.0f, 255.0f);
+            const float g = clampf(82.0f  + 156.0f * std::pow(t, 0.88f), 0.0f, 255.0f);
+            const float b = clampf(4.0f   + 36.0f  * (t * t),            0.0f, 255.0f);
+            pal_[0][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+        }
+        // 1: Velvet Matte Black Nose
+        {
+            const float r = clampf(12.0f + 42.0f * t, 0.0f, 255.0f);
+            const float g = clampf(9.0f  + 30.0f * t, 0.0f, 255.0f);
+            const float b = clampf(8.0f  + 28.0f * t, 0.0f, 255.0f);
+            pal_[1][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+        }
+        // 2: Crisp Pure White 3D Eye Dome
+        {
+            const float r = clampf(198.0f + 57.0f * t, 0.0f, 255.0f);
+            const float g = clampf(196.0f + 59.0f * t, 0.0f, 255.0f);
+            const float b = clampf(196.0f + 59.0f * t, 0.0f, 255.0f);
+            pal_[2][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+        }
+        // 3: Pure Solid Matte Black Pupil (ZERO white catchlight!)
+        {
+            const float r = clampf(12.0f + 16.0f * t, 0.0f, 255.0f);
+            const float g = clampf(11.0f + 15.0f * t, 0.0f, 255.0f);
+            const float b = clampf(12.0f + 16.0f * t, 0.0f, 255.0f);
+            pal_[3][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+        }
+        // 4: Warm Buttercream Belly Oval
+        {
+            const float r = clampf(184.0f + 74.0f  * std::pow(t, 0.60f), 0.0f, 255.0f);
+            const float g = clampf(152.0f + 102.0f * std::pow(t, 0.80f), 0.0f, 255.0f);
+            const float b = clampf(72.0f  + 118.0f * std::pow(t, 1.05f), 0.0f, 255.0f);
+            pal_[4][i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
         }
     }
 }
@@ -235,147 +246,94 @@ void ClayEngine::buildMatcaps() {
 void ClayEngine::beginPrepare(const AnimState& anim) {
     xf_.t_start_us = esp_timer_get_time();
 
-    const float t = anim.time_s;
-    const float breathe = std::sin(t * 2.5f);
-    float scaleXZ = 1.0f + 0.018f * breathe;
-    float scaleY  = 1.0f - 0.015f * breathe;
-    float jumpY   = 0.0f;
-    if (anim.pet_pulse > 0.001f) {
-        const float p = 1.0f - anim.pet_pulse;
-        const float hop = std::sin(p * 3.14159265f);
-        jumpY = hop * hop * 0.14f;
-        const float sq = std::sin(p * 12.566f) * anim.pet_pulse;
-        scaleY  += sq * 0.09f;
-        scaleXZ -= sq * 0.07f;
-    }
-
-    const float ear_wob = std::sin(t * 3.0f) * 0.022f + std::sin(t * 16.0f) * anim.pet_pulse * 0.05f;
-    const float tail_wag = std::sin(t * (anim.pet_pulse > 0.1f ? 16.0f : 5.2f))
-                         * (anim.pet_pulse > 0.1f ? 0.12f : 0.06f);
-
     const float yaw = anim.yaw_rad;
-    const float pitch = clampf(anim.pitch_rad, -0.65f, 0.85f);
+    const float pitch = clampf(anim.pitch_rad, -0.70f, 0.85f);
     const float cy = std::cos(yaw), sy = std::sin(yaw);
     const float cp = std::cos(pitch), sp = std::sin(pitch);
 
-    const float cam_dist = 3.28f;
-    const float focal = 510.0f;
+    const float cam_dist = 3.24f;
+    const float focal = 518.0f;
     const float obj_cy = 0.82f;
-    const float y_off = 0.02f * (1.0f - scaleY) + jumpY - obj_cy;
-
     const float ps = dog_mesh::kPosScale;
-    const float sxz = ps * scaleXZ;
-    const float sy_s = ps * scaleY;
 
-    xf_.m00 = focal * (cy * sxz);
+    // Pre-combine rotation + scale + focal for rigid benchmark model (ZERO branches per vertex!)
+    xf_.m00 = focal * (cy * ps);
     xf_.m01 = 0.0f;
-    xf_.m02 = focal * (sy * sxz);
-    xf_.tx  = 0.0f;
+    xf_.m02 = focal * (sy * ps);
 
-    xf_.m10 = -focal * (-sy * sp * sxz);
-    xf_.m11 = -focal * (cp * sy_s);
-    xf_.m12 = -focal * (-cy * sp * sxz);
-    xf_.ty  = -focal * (cp * y_off);
+    xf_.m10 = -focal * (-sy * sp * ps);
+    xf_.m11 = -focal * (cp * ps);
+    xf_.m12 = -focal * (-cy * sp * ps);
+    xf_.ty  =  focal * (cp * obj_cy);
 
-    xf_.m20 =  cp * sy * sxz;
-    xf_.m21 = -sp * sy_s;
-    xf_.m22 = -cp * cy * sxz;
-    xf_.tz  = cam_dist - sp * y_off;
+    xf_.m20 =  cp * sy * ps;
+    xf_.m21 = -sp * ps;
+    xf_.m22 = -cp * cy * ps;
+    xf_.tz  =  cam_dist + sp * obj_cy;
 
-    const float ns = 15.0f / 127.0f;
-    xf_.n00 =  cy * ns;
-    xf_.n01 =  0.0f;
-    xf_.n02 =  sy * ns;
-    xf_.n10 = -sy * sp * ns;
-    xf_.n11 = -cp * ns;
-    xf_.n12 =  cy * sp * ns;
+    // Inverse-rotate view-space key, fill, and view vectors into object space ONCE per frame!
+    // (Saves rotating every normal -> just 2 dot products in object space!)
+    auto invRot = [&](Vec3 v) -> Vec3 {
+        // Inverse of pitch (cp, sp) then yaw (cy, sy):
+        const float r1x = v.x;
+        const float r1y = v.y * cp + v.z * sp;
+        const float r1z = -v.y * sp + v.z * cp;
+        return {r1x * cy - r1z * sy, r1y, r1x * sy + r1z * cy};
+    };
+    const Vec3 keyO  = invRot(norm3({-0.38f, 0.62f, 0.68f}));
+    const Vec3 fillO = invRot(norm3({ 0.65f, -0.10f, 0.55f}));
+    const Vec3 viewO = invRot({0.0f, 0.0f, 1.0f});
 
-    xf_.cy = cy; xf_.sy = sy; xf_.cp = cp; xf_.sp = sp;
-    xf_.scaleXZ = scaleXZ; xf_.scaleY = scaleY; xf_.jumpY = jumpY;
-    xf_.ear_wob = ear_wob; xf_.tail_wag = tail_wag;
-
-    {
-        const float qy = 0.02f - obj_cy;
-        const float vy = qy * cp;
-        const float vz = qy * sp;
-        const float invZ = 1.0f / (cam_dist - vz);
-        shadow_cx_ = kScreenW / 2;
-        shadow_cy_ = static_cast<int>(kScreenH * 0.515f - vy * focal * invZ);
-        const float hopScale = 1.0f - jumpY * 1.4f;
-        shadow_rx_ = std::max(36, static_cast<int>(126.0f * hopScale));
-        shadow_ry_ = std::max(14, static_cast<int>((22.0f + std::fabs(sp) * 56.0f) * hopScale));
-    }
+    const float ns = 1.0f / 127.0f;
+    xf_.lk_x = keyO.x  * ns; xf_.lk_y = keyO.y  * ns; xf_.lk_z = keyO.z  * ns;
+    xf_.lf_x = fillO.x * ns; xf_.lf_y = fillO.y * ns; xf_.lf_z = fillO.z * ns;
+    xf_.lv_x = viewO.x * ns; xf_.lv_y = viewO.y * ns; xf_.lv_z = viewO.z * ns;
 }
 
 void IRAM_ATTR ClayEngine::transformVertsRange(int start_idx, int end_idx) {
     const FrameXform xf = xf_;
     const float cx = kScreenW * 0.5f;
     const float cy_scr = kScreenH * 0.515f;
-    const float tail_abs = std::fabs(xf.tail_wag) * 0.25f;
     const dog_mesh::PackedVert* const kv = sram_verts_
         ? static_cast<const dog_mesh::PackedVert*>(sram_verts_) : dog_mesh::kVerts;
     ScreenVert* const sv_arr = sverts_;
 
     for (int i = start_idx; i < end_idx; ++i) {
         const dog_mesh::PackedVert v = kv[i];
-        float z_cam, scr_x, scr_y;
+        const float x = static_cast<float>(v.x);
+        const float y = static_cast<float>(v.y);
+        const float z = static_cast<float>(v.z);
 
-        if (__builtin_expect(v.part == 0, 1)) {
-            const float x = static_cast<float>(v.x);
-            const float y = static_cast<float>(v.y);
-            const float z = static_cast<float>(v.z);
-            z_cam = xf.m20 * x + xf.m21 * y + xf.m22 * z + xf.tz;
-            const float invZ = 1.0f / z_cam;
-            scr_x = cx + (xf.m00 * x + xf.m02 * z) * invZ;
-            scr_y = cy_scr + (xf.m10 * x + xf.m11 * y + xf.m12 * z + xf.ty) * invZ;
-        } else {
-            float px = v.x * dog_mesh::kPosScale;
-            float py = v.y * dog_mesh::kPosScale;
-            float pz = v.z * dog_mesh::kPosScale;
-            if (v.part == 4) {
-                float w = clampf((-0.25f - pz) * 1.9f, 0.0f, 1.0f);
-                w *= w;
-                px += xf.tail_wag * w;
-                py += tail_abs * w;
-            } else {
-                float w = clampf((py - 1.295f) * 3.0f, 0.0f, 1.0f);
-                w *= w;
-                px += ((v.part == 2) ? -xf.ear_wob : xf.ear_wob) * w;
-                pz += xf.ear_wob * 0.35f * w;
-            }
-            const float qx = px * xf.scaleXZ;
-            const float qy = 0.02f + (py - 0.02f) * xf.scaleY + xf.jumpY - 0.82f;
-            const float qz = pz * xf.scaleXZ;
-            const float r1x = qx * xf.cy + qz * xf.sy;
-            const float r1z = -qx * xf.sy + qz * xf.cy;
-            const float vy = qy * xf.cp - r1z * xf.sp;
-            const float vz = qy * xf.sp + r1z * xf.cp;
-            z_cam = 3.28f - vz;
-            const float invZ = 510.0f / z_cam;
-            scr_x = cx + r1x * invZ;
-            scr_y = cy_scr - vy * invZ;
-        }
+        const float z_cam = xf.m20 * x + xf.m21 * y + xf.m22 * z + xf.tz;
+        const float invZ = 1.0f / z_cam;
+        const float scr_x = cx + (xf.m00 * x + xf.m02 * z) * invZ;
+        const float scr_y = cy_scr + (xf.m10 * x + xf.m11 * y + xf.m12 * z + xf.ty) * invZ;
 
+        // Object-space studio lighting + velvet Fresnel rim + baked cavity AO (no normal rotation needed!)
         const float nx = static_cast<float>(v.nx);
         const float ny = static_cast<float>(v.ny);
         const float nz = static_cast<float>(v.nz);
-        const int mu = clampi(static_cast<int>(15.5f + xf.n00 * nx + xf.n02 * nz), 0, 30);
-        const int mv = clampi(static_cast<int>(15.5f + xf.n10 * nx + xf.n11 * ny + xf.n12 * nz), 0, 30);
+        const float ndl = clampf((nx * xf.lk_x + ny * xf.lk_y + nz * xf.lk_z) * 0.52f + 0.52f, 0.0f, 1.0f);
+        const float fill = clampf((nx * xf.lf_x + ny * xf.lf_y + nz * xf.lf_z) * 0.5f + 0.5f, 0.0f, 1.0f);
+        const float ndv = clampf(nx * xf.lv_x + ny * xf.lv_y + nz * xf.lv_z, 0.0f, 1.0f);
+        const float rim = (1.0f - ndv) * (1.0f - ndv);
+
+        // Combine key + soft fill + velvety rim + baked studio AO [0.58..1.0] into smooth 0..255 index!
+        const float ao = 0.58f + static_cast<float>(v.ao) * (0.42f / 255.0f);
+        float lum = (ndl * ndl * 0.62f + ndl * 0.24f + fill * 0.08f + rim * 0.16f) * ao;
+        const int lit = clampi(static_cast<int>(lum * 255.0f + 0.5f), 0, 255);
         const float zn = clampf((z_cam - 1.5f) * (30000.0f / 4.0f), 0.0f, 30000.0f);
 
         ScreenVert& sv = sv_arr[i];
         sv.sx = scr_x;
         sv.sy = scr_y;
         sv.z16 = static_cast<uint16_t>(zn);
-        sv.mu = static_cast<uint8_t>(mu);
-        sv.mv = static_cast<uint8_t>(mv);
-        sv.ao = v.ao;
+        sv.lit = static_cast<uint8_t>(lit);
         sv.mat = v.mat;
     }
 }
 
 void IRAM_ATTR ClayEngine::computeDynamicSplitX() {
-    // Subsample every 4th vertex (~300 adds, <3 us!) to track the exact screen-X centroid across 360 deg spin!
     const ScreenVert* const sv = sverts_;
     float sum_x = 0.0f;
     int cnt = 0;
@@ -430,7 +388,6 @@ void IRAM_ATTR ClayEngine::cullTrianglesRange(int worker_id, int start_tri, int 
         const int16_t min_x = static_cast<int16_t>(clampi(static_cast<int>(fmin_x) - 1, 0, kScreenW - 1));
         const int16_t max_x = static_cast<int16_t>(clampi(static_cast<int>(fmax_x) + 1, 0, kScreenW - 1));
 
-        // Tile layout: 14 strips x 2 dynamic L/R halves at split_x_ -> 50/50 load balance at EVERY 360 deg angle!
         const uint8_t strip0 = y2s[min_y];
         const uint8_t strip1 = y2s[max_y];
         const uint8_t lr_mask = static_cast<uint8_t>((min_x < sx_mid ? 1u : 0u) |
@@ -501,126 +458,6 @@ void IRAM_ATTR ClayEngine::finishBinning(RenderStats& out_stats) {
     out_stats.prep_us = static_cast<uint32_t>(esp_timer_get_time() - xf_.t_start_us);
 }
 
-// True IRAM_ATTR static inline span-half rasterizer (NO C++ lambda -> ZERO Flash calls, ZERO capture spills!)
-static inline void IRAM_ATTR rasterSpanHalf(
-    int ys, int ye, int x0, int y0, int x1_lim, int w, int dst_stride, int ref_x,
-    float xL_start, float dxL, float xR_start, float dxR,
-    float va_sx, float va_sy, float va_z, float va_u, float va_v,
-    float dz_dx_f, float dz_dy_f, float du_dx_f, float du_dy_f, float dv_dx_f, float dv_dy_f,
-    int32_t dz_dx, int32_t dz_dy, int32_t du_dx, int32_t du_dy, int32_t dv_dx, int32_t dv_dy,
-    bool interp_ao, bool dither_on, float ao_a, float dao_dx_f, float dao_dy_f, int32_t dao_dx, int32_t dao_dy,
-    const uint16_t* mc, uint16_t* zb, uint16_t* dst_be)
-{
-    int32_t xLf = static_cast<int32_t>(xL_start * 65536.0f);
-    int32_t xRf = static_cast<int32_t>(xR_start * 65536.0f);
-    const int32_t dxLf = static_cast<int32_t>(dxL * 65536.0f);
-    const int32_t dxRf = static_cast<int32_t>(dxR * 65536.0f);
-
-    const float rx_rel = (static_cast<float>(ref_x) + 0.5f) - va_sx;
-    const float ry_rel = (static_cast<float>(ys) + 0.5f) - va_sy;
-    int32_t z_row = static_cast<int32_t>((va_z + dz_dx_f * rx_rel + dz_dy_f * ry_rel) * 16384.0f);
-    int32_t u_row = static_cast<int32_t>((va_u + du_dx_f * rx_rel + du_dy_f * ry_rel) * 65536.0f);
-    int32_t v_row = static_cast<int32_t>((va_v + dv_dx_f * rx_rel + dv_dy_f * ry_rel) * 65536.0f);
-
-    if (!interp_ao) {
-        if (!dither_on) {
-            for (int y = ys; y <= ye; ++y) {
-                int sx0 = (xLf + 0x7FFF) >> 16;
-                int sx1 = ((xRf + 0x7FFF) >> 16) - 1;
-                xLf += dxLf; xRf += dxRf;
-                if (sx0 < x0) sx0 = x0;
-                if (sx1 > x1_lim) sx1 = x1_lim;
-                if (sx0 <= sx1) {
-                    const int dx = sx0 - ref_x;
-                    int32_t zf = z_row + dx * dz_dx;
-                    int32_t uf = u_row + dx * du_dx;
-                    int32_t vf = v_row + dx * dv_dx;
-                    const int ly = y - y0;
-                    const int lx0 = sx0 - x0;
-                    uint16_t* zp = zb + ly * w + lx0;
-                    uint16_t* cp = dst_be + ly * dst_stride + lx0;
-                    for (int n = sx1 - sx0 + 1; n > 0; --n, ++zp, ++cp) {
-                        const uint16_t z = static_cast<uint16_t>(zf >> 14);
-                        if (z < *zp) {
-                            *zp = z;
-                            const int u = clampi(uf >> 16, 0, kMatSize - 1);
-                            const int v = clampi(vf >> 16, 0, kMatSize - 1);
-                            *cp = mc[(v << 5) | u];
-                        }
-                        zf += dz_dx; uf += du_dx; vf += dv_dx;
-                    }
-                }
-                z_row += dz_dy; u_row += du_dy; v_row += dv_dy;
-            }
-        } else {
-            for (int y = ys; y <= ye; ++y) {
-                int sx0 = (xLf + 0x7FFF) >> 16;
-                int sx1 = ((xRf + 0x7FFF) >> 16) - 1;
-                xLf += dxLf; xRf += dxRf;
-                if (sx0 < x0) sx0 = x0;
-                if (sx1 > x1_lim) sx1 = x1_lim;
-                if (sx0 <= sx1) {
-                    const int dx = sx0 - ref_x;
-                    int32_t zf = z_row + dx * dz_dx;
-                    int32_t uf = u_row + dx * du_dx;
-                    int32_t vf = v_row + dx * dv_dx;
-                    const int ly = y - y0;
-                    const int lx0 = sx0 - x0;
-                    uint16_t* zp = zb + ly * w + lx0;
-                    uint16_t* cp = dst_be + ly * dst_stride + lx0;
-                    int32_t d = ((sx0 ^ y) & 1) ? 0x8000 : 0;
-                    for (int n = sx1 - sx0 + 1; n > 0; --n, ++zp, ++cp) {
-                        const uint16_t z = static_cast<uint16_t>(zf >> 14);
-                        if (z < *zp) {
-                            *zp = z;
-                            const int u = clampi((uf + d) >> 16, 0, kMatSize - 1);
-                            const int v = clampi((vf + d) >> 16, 0, kMatSize - 1);
-                            *cp = mc[(v << 5) | u];
-                        }
-                        d ^= 0x8000;
-                        zf += dz_dx; uf += du_dx; vf += dv_dx;
-                    }
-                }
-                z_row += dz_dy; u_row += du_dy; v_row += dv_dy;
-            }
-        }
-    } else {
-        int32_t a_row = static_cast<int32_t>((ao_a + dao_dx_f * rx_rel + dao_dy_f * ry_rel) * 65536.0f);
-        for (int y = ys; y <= ye; ++y) {
-            int sx0 = (xLf + 0x7FFF) >> 16;
-            int sx1 = ((xRf + 0x7FFF) >> 16) - 1;
-            xLf += dxLf; xRf += dxRf;
-            if (sx0 < x0) sx0 = x0;
-            if (sx1 > x1_lim) sx1 = x1_lim;
-            if (sx0 <= sx1) {
-                const int dx = sx0 - ref_x;
-                int32_t zf  = z_row + dx * dz_dx;
-                int32_t uf  = u_row + dx * du_dx;
-                int32_t vf  = v_row + dx * dv_dx;
-                int32_t aof = a_row + dx * dao_dx;
-                const int ly = y - y0;
-                const int lx0 = sx0 - x0;
-                uint16_t* zp = zb + ly * w + lx0;
-                uint16_t* cp = dst_be + ly * dst_stride + lx0;
-                int32_t d = ((sx0 ^ y) & 1) ? 0x8000 : 0;
-                for (int n = sx1 - sx0 + 1; n > 0; --n, ++zp, ++cp) {
-                    const uint16_t z = static_cast<uint16_t>(zf >> 14);
-                    if (z < *zp) {
-                        *zp = z;
-                        const int a = clampi((aof + d) >> 16, 0, kAoLevels - 1);
-                        const int u = clampi((uf  + d) >> 16, 0, kMatSize - 1);
-                        const int v = clampi((vf  + d) >> 16, 0, kMatSize - 1);
-                        *cp = mc[(a << 10) | (v << 5) | u];
-                    }
-                    d ^= 0x8000;
-                    zf += dz_dx; uf += du_dx; vf += dv_dx; aof += dao_dx;
-                }
-            }
-            z_row += dz_dy; u_row += du_dy; v_row += dv_dy; a_row += dao_dy;
-        }
-    }
-}
-
 void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int y0, int w, int h,
                                           int dst_stride, uint16_t* dst_be, const FrameOverlay& ov,
                                           uint32_t* out_bg_us, uint32_t* out_tri_us) const {
@@ -628,7 +465,7 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
     const int64_t t_bg0 = esp_timer_get_time();
     uint16_t* const zb = zbuf_[core_id & 1];
 
-    // 1. Clipped Z-buffer clear + 8-pixel 32-bit burst backdrop fill with pre-clipped shadow span!
+    // 1. Clipped Z-clear + pure AMOLED #000000 black memset (zero background math!)
     const int b_start = bin_offset_[tile_idx];
     const int b_end = std::min(bin_offset_[tile_idx + 1], kMaxBinEntries);
     if (b_start < b_end) {
@@ -642,52 +479,21 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
         }
     }
 
-    // Pure AMOLED #000000 black background + ultra-fast LUT spotlight halo under sitting base!
-    const int scx = shadow_cx_;
-    const int scy = shadow_cy_;
-    const int inv_rx2 = (1 << 20) / std::max(1, shadow_rx_ * shadow_rx_);
-    const int inv_ry2 = (1 << 20) / std::max(1, shadow_ry_ * shadow_ry_);
-    const uint16_t* const glow_lut = spot_glow_be_;
     const size_t row_bytes = static_cast<size_t>(w) * sizeof(uint16_t);
-
     for (int ly = 0; ly < h; ++ly) {
-        const int sy = y0 + ly;
-        const int dy_s = sy - scy;
-        const int sy_term = dy_s * dy_s * inv_ry2;
-        uint16_t* const row = dst_be + ly * dst_stride;
-
-        if (sy_term >= (1 << 20)) {
-            std::memset(row, 0, row_bytes);
-        } else {
-            const float rem = 1.0f - static_cast<float>(sy_term) * (1.0f / 1048576.0f);
-            const int hw = static_cast<int>(std::sqrt(std::max(0.0f, rem)) * shadow_rx_) + 1;
-            const int s0 = clampi((scx - hw) - x0, 0, w);
-            const int s1 = clampi((scx + hw) - x0, 0, w);
-            if (s0 > 0) std::memset(row, 0, static_cast<size_t>(s0) * sizeof(uint16_t));
-            if (s1 < w) std::memset(row + s1, 0, static_cast<size_t>(w - s1) * sizeof(uint16_t));
-            for (int lx = s0; lx < s1; ++lx) {
-                const int dx_s = (x0 + lx) - scx;
-                const int d2 = (dx_s * dx_s * inv_rx2 + sy_term) >> 12;
-                row[lx] = (d2 >= 256) ? 0x0000 : glow_lut[(255 - d2) >> 2];
-            }
-        }
+        std::memset(dst_be + ly * dst_stride, 0, row_bytes);
     }
 
     const int64_t t_tri0 = esp_timer_get_time();
     if (out_bg_us) *out_bg_us += static_cast<uint32_t>(t_tri0 - t_bg0);
 
-    // 2. Integer-Stepped Scanline-Span Rasterizer + 1-Cycle Register XOR Dither!
+    // 2. Constant-Slope 1D Gouraud Scanline Rasterizer (2 interpolants: z + lit!)
     const int x1_lim = x0 + w - 1;
     const int y1_lim = y0 + h - 1;
 
     const ScreenVert* const sv = sverts_;
     const dog_mesh::TriIdx* const kt = sram_tris_
         ? static_cast<const dog_mesh::TriIdx*>(sram_tris_) : dog_mesh::kTris;
-    const uint16_t* const mc_yel = mat_yellow_;
-    const uint16_t* const mc_crm = mat_cream_;
-    const uint16_t* const mc_nos = mat_nose_;
-    const uint16_t* const mc_eye = mat_eye_;
-    const uint16_t* const mc_pup = mat_pupil_;
 
     for (int bi = b_start; bi < b_end; ++bi) {
         const dog_mesh::TriIdx tri = kt[bin_tri_[bi]];
@@ -725,51 +531,17 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
         const float dz_dx_f = dz1 * dw1_dx + dz2 * dw2_dx;
         const float dz_dy_f = dz1 * dw1_dy + dz2 * dw2_dy;
 
-        const float du1 = static_cast<float>(vb.mu) - static_cast<float>(va.mu);
-        const float du2 = static_cast<float>(vc.mu) - static_cast<float>(va.mu);
-        const float du_dx_f = du1 * dw1_dx + du2 * dw2_dx;
-        const float du_dy_f = du1 * dw1_dy + du2 * dw2_dy;
-
-        const float dv1 = static_cast<float>(vb.mv) - static_cast<float>(va.mv);
-        const float dv2 = static_cast<float>(vc.mv) - static_cast<float>(va.mv);
-        const float dv_dx_f = dv1 * dw1_dx + dv2 * dw2_dx;
-        const float dv_dy_f = dv1 * dw1_dy + dv2 * dw2_dy;
+        const float dl1 = static_cast<float>(vb.lit) - static_cast<float>(va.lit);
+        const float dl2 = static_cast<float>(vc.lit) - static_cast<float>(va.lit);
+        const float dl_dx_f = dl1 * dw1_dx + dl2 * dw2_dx;
+        const float dl_dy_f = dl1 * dw1_dy + dl2 * dw2_dy;
 
         const int32_t dz_dx = static_cast<int32_t>(dz_dx_f * 16384.0f);
         const int32_t dz_dy = static_cast<int32_t>(dz_dy_f * 16384.0f);
-        const int32_t du_dx = static_cast<int32_t>(du_dx_f * 65536.0f);
-        const int32_t du_dy = static_cast<int32_t>(du_dy_f * 65536.0f);
-        const int32_t dv_dx = static_cast<int32_t>(dv_dx_f * 65536.0f);
-        const int32_t dv_dy = static_cast<int32_t>(dv_dy_f * 65536.0f);
+        const int32_t dl_dx = static_cast<int32_t>(dl_dx_f * 65536.0f);
+        const int32_t dl_dy = static_cast<int32_t>(dl_dy_f * 65536.0f);
 
-        const uint8_t mat = va.mat;
-        const uint16_t* mc = (mat == 0) ? mc_yel :
-                             (mat == 4) ? mc_crm :
-                             (mat == 1) ? mc_nos :
-                             (mat == 2) ? mc_eye : mc_pup;
-
-        // 85%+ of body/belly triangles use single AO slice (zero per-pixel AO interpolation!)
-        bool interp_ao = false;
-        float dao_dx_f = 0.0f, dao_dy_f = 0.0f, ao_a = 0.0f;
-        int32_t dao_dx = 0, dao_dy = 0;
-        if (mat == 0 || mat == 4) {
-            const uint8_t mn_ao = std::min({va.ao, vb.ao, vc.ao});
-            const uint8_t mx_ao = std::max({va.ao, vb.ao, vc.ao});
-            if (mx_ao - mn_ao <= 34) {
-                const int al = clampi(((static_cast<int>(va.ao) + vb.ao + vc.ao) * 7 + 382) / (3 * 255), 0, kAoLevels - 1);
-                mc += (al << 10);
-            } else {
-                interp_ao = true;
-                constexpr float kAoScale = 6.98f / 255.0f;
-                ao_a = static_cast<float>(va.ao) * kAoScale;
-                const float da1 = (static_cast<float>(vb.ao) - static_cast<float>(va.ao)) * kAoScale;
-                const float da2 = (static_cast<float>(vc.ao) - static_cast<float>(va.ao)) * kAoScale;
-                dao_dx_f = da1 * dw1_dx + da2 * dw2_dx;
-                dao_dy_f = da1 * dw1_dy + da2 * dw2_dy;
-                dao_dx = static_cast<int32_t>(dao_dx_f * 65536.0f);
-                dao_dy = static_cast<int32_t>(dao_dy_f * 65536.0f);
-            }
-        }
+        const uint16_t* const pal = pal_[va.mat < 5 ? va.mat : 0];
 
         const float dx02 = (p2->sx - p0->sx) / dy02;
         const float x_mid = p0->sx + (p1->sy - p0->sy) * dx02;
@@ -780,7 +552,6 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
         const int y_bot_e = std::min(y1_lim, fast_ceil_m05(p2->sy) - 1);
         const int ref_x = std::max(x0, static_cast<int>(min_xf));
 
-        const bool dither_on = (mat == 0 || mat == 4);
         const int y_top_e = std::min(y1_lim, y_mid_i - 1);
         const float dy01 = p1->sy - p0->sy;
         if (y_top_s <= y_top_e && dy01 > 1e-5f) {
@@ -788,14 +559,13 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
             const float dy_s = (static_cast<float>(y_top_s) + 0.5f) - p0->sy;
             const float xA = p0->sx + dy_s * dx02;
             const float xB = p0->sx + dy_s * dx01;
-            rasterSpanHalf(y_top_s, y_top_e, x0, y0, x1_lim, w, dst_stride, ref_x,
-                           long_is_left ? xA : xB, long_is_left ? dx02 : dx01,
-                           long_is_left ? xB : xA, long_is_left ? dx01 : dx02,
-                           va.sx, va.sy, static_cast<float>(va.z16), static_cast<float>(va.mu), static_cast<float>(va.mv),
-                           dz_dx_f, dz_dy_f, du_dx_f, du_dy_f, dv_dx_f, dv_dy_f,
-                           dz_dx, dz_dy, du_dx, du_dy, dv_dx, dv_dy,
-                           interp_ao, dither_on, ao_a, dao_dx_f, dao_dy_f, dao_dx, dao_dy,
-                           mc, zb, dst_be);
+            rasterGouraudHalf(y_top_s, y_top_e, x0, y0, x1_lim, w, dst_stride, ref_x,
+                              long_is_left ? xA : xB, long_is_left ? dx02 : dx01,
+                              long_is_left ? xB : xA, long_is_left ? dx01 : dx02,
+                              va.sx, va.sy, static_cast<float>(va.z16), static_cast<float>(va.lit),
+                              dz_dx_f, dz_dy_f, dl_dx_f, dl_dy_f,
+                              dz_dx, dz_dy, dl_dx, dl_dy,
+                              pal, zb, dst_be);
         }
 
         const int y_bot_s = std::max(y0, y_mid_i);
@@ -805,62 +575,25 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
             const float y_c = static_cast<float>(y_bot_s) + 0.5f;
             const float xA = p0->sx + (y_c - p0->sy) * dx02;
             const float xB = p1->sx + (y_c - p1->sy) * dx12;
-            rasterSpanHalf(y_bot_s, y_bot_e, x0, y0, x1_lim, w, dst_stride, ref_x,
-                           long_is_left ? xA : xB, long_is_left ? dx02 : dx12,
-                           long_is_left ? xB : xA, long_is_left ? dx12 : dx02,
-                           va.sx, va.sy, static_cast<float>(va.z16), static_cast<float>(va.mu), static_cast<float>(va.mv),
-                           dz_dx_f, dz_dy_f, du_dx_f, du_dy_f, dv_dx_f, dv_dy_f,
-                           dz_dx, dz_dy, du_dx, du_dy, dv_dx, dv_dy,
-                           interp_ao, dither_on, ao_a, dao_dx_f, dao_dy_f, dao_dx, dao_dy,
-                           mc, zb, dst_be);
+            rasterGouraudHalf(y_bot_s, y_bot_e, x0, y0, x1_lim, w, dst_stride, ref_x,
+                              long_is_left ? xA : xB, long_is_left ? dx02 : dx12,
+                              long_is_left ? xB : xA, long_is_left ? dx12 : dx02,
+                              va.sx, va.sy, static_cast<float>(va.z16), static_cast<float>(va.lit),
+                              dz_dx_f, dz_dy_f, dl_dx_f, dl_dy_f,
+                              dz_dx, dz_dy, dl_dx, dl_dy,
+                              pal, zb, dst_be);
         }
     }
 
     if (out_tri_us) *out_tri_us += static_cast<uint32_t>(esp_timer_get_time() - t_tri0);
 
-    // Note: pass dst_stride to overlay helpers so L/R halves write to exact strip stride!
-    if (ov.hearts && ov.heart_count > 0) {
-        for (int i = 0; i < ov.heart_count; ++i) {
-            if (ov.hearts[i].life > 0.0f) {
-                const float hx = ov.hearts[i].x, hy = ov.hearts[i].y, life = ov.hearts[i].life;
-                const int s = (life > 0.7f) ? 3 : 2;
-                const int x_st = static_cast<int>(hx) - (9 * s) / 2;
-                const int y_st = static_cast<int>(hy) - (8 * s) / 2;
-                if (y_st + 8 * s < y0 || y_st >= y0 + h) continue;
-                const uint16_t pink_be = bswap16(pack565(255, 92, 138));
-                const uint16_t hi_be = bswap16(pack565(255, 200, 218));
-                const uint16_t edge_be = bswap16(pack565(170, 36, 76));
-                for (int r = 0; r < 8; ++r) {
-                    const uint16_t rowm = kHeartMask[r];
-                    for (int c = 0; c < 9; ++c) {
-                        if (!(rowm & (1u << (8 - c)))) continue;
-                        uint16_t col = pink_be;
-                        if ((r == 1 && (c == 2 || c == 6)) || (r == 2 && c == 1)) col = hi_be;
-                        else if (r == 7 || r == 0) col = edge_be;
-                        for (int sy = 0; sy < s; ++sy) {
-                            const int ly = y_st + r * s + sy - y0;
-                            if (static_cast<unsigned>(ly) >= static_cast<unsigned>(h)) continue;
-                            for (int sx = 0; sx < s; ++sx) {
-                                const int lx = x_st + c * s + sx - x0;
-                                if (static_cast<unsigned>(lx) < static_cast<unsigned>(w)) dst_be[ly * dst_stride + lx] = col;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    const uint16_t fg_be = bswap16(pack565(255, 240, 180));
-    const uint16_t ol_be = bswap16(pack565(20, 14, 10));
-    auto drawTxt = [&](int screen_y, const char* txt) {
-        if (!txt || !txt[0]) return;
-        constexpr int scale = 2;
-        if (screen_y + 7 * scale + 2 < y0 || screen_y - 2 >= y0 + h) return;
-        const int len = static_cast<int>(std::strlen(txt));
-        const int start_x = (kScreenW - (len * 6 * scale - scale)) / 2;
-        for (int pass = 0; pass < 2; ++pass) {
-            const uint16_t col = (pass == 0) ? ol_be : fg_be;
+    // 3. Clean M5-Benchmark style HUD (top title + subtitle, bottom bold FPS)
+    if (ov.show_hud) {
+        auto drawTxt = [&](int screen_y, int scale, const char* txt, uint16_t fg_be) {
+            if (!txt || !txt[0]) return;
+            if (screen_y + 7 * scale < y0 || screen_y >= y0 + h) return;
+            const int len = static_cast<int>(std::strlen(txt));
+            const int start_x = (kScreenW - (len * 6 * scale - scale)) / 2;
             for (int ci = 0; ci < len; ++ci) {
                 const uint8_t* cols = find_glyph(txt[ci]);
                 const int gx = start_x + ci * 6 * scale;
@@ -871,23 +604,27 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
                         if (!(bits & (1u << r))) continue;
                         const int px = gx + c * scale;
                         const int py = screen_y + r * scale;
-                        const int o0 = (pass == 0) ? -1 : 0;
-                        const int o1 = (pass == 0) ? scale : (scale - 1);
-                        for (int oy = o0; oy <= o1; ++oy) {
+                        for (int oy = 0; oy < scale; ++oy) {
                             const int ly = py + oy - y0;
                             if (static_cast<unsigned>(ly) >= static_cast<unsigned>(h)) continue;
-                            for (int ox = o0; ox <= o1; ++ox) {
+                            for (int ox = 0; ox < scale; ++ox) {
                                 const int lx = px + ox - x0;
-                                if (static_cast<unsigned>(lx) < static_cast<unsigned>(w)) dst_be[ly * dst_stride + lx] = col;
+                                if (static_cast<unsigned>(lx) < static_cast<unsigned>(w)) {
+                                    dst_be[ly * dst_stride + lx] = fg_be;
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-    };
-    if (ov.show_banner && ov.banner_text[0]) drawTxt(38, ov.banner_text);
-    if (ov.show_hud && ov.fps_text[0]) drawTxt(412, ov.fps_text);
+        };
+        const uint16_t gold_be = bswap16(pack565(255, 214, 72));
+        const uint16_t dim_be  = bswap16(pack565(148, 156, 170));
+        const uint16_t fps_be  = bswap16(pack565(120, 255, 168));
+        drawTxt(30, 2, ov.title_text, gold_be);
+        drawTxt(50, 1, ov.sub_text, dim_be);
+        drawTxt(412, 2, ov.fps_text, fps_be);
+    }
 }
 
 } // namespace clay3d
