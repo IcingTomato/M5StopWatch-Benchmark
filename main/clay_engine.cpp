@@ -1,6 +1,7 @@
 #include "clay_engine.h"
 #include "co5300_raw.h"
 #include "dog_mesh.h"
+#include "frog_mesh.h"
 
 #include <esp_attr.h>
 #include <esp_heap_caps.h>
@@ -169,8 +170,14 @@ static inline void IRAM_ATTR rasterGouraudHalf(
 
 } // namespace
 
-int ClayEngine::vertCount() const { return dog_mesh::kVertCount; }
-int ClayEngine::triCount() const { return dog_mesh::kTriCount; }
+constexpr int kMaxVerts = (dog_mesh::kVertCount > frog_mesh::kVertCount)
+                              ? dog_mesh::kVertCount : frog_mesh::kVertCount;
+constexpr int kMaxTris  = (dog_mesh::kTriCount > frog_mesh::kTriCount)
+                              ? dog_mesh::kTriCount : frog_mesh::kTriCount;
+
+const char* ClayEngine::modelTitle() const {
+    return (model_ == BenchmarkModel::MilkFrog) ? "MILK FROG" : "SANKUAI MOUSE";
+}
 
 bool ClayEngine::init() {
     auto alloc_int = [](size_t bytes) -> void* {
@@ -181,23 +188,21 @@ bool ClayEngine::init() {
 
     for (int i = 0; i < 2; ++i) {
         zbuf_[i] = static_cast<uint16_t*>(alloc_int(kMaxSubW * kStripH * sizeof(uint16_t)));
-        const int half_cap = (dog_mesh::kTriCount / 2) + 64;
+        const int half_cap = (kMaxTris / 2) + 64;
         cull_[i].tri    = static_cast<uint16_t*>(alloc_int(half_cap * sizeof(uint16_t)));
         cull_[i].s0     = static_cast<uint8_t*>(alloc_int(half_cap));
         cull_[i].s1     = static_cast<uint8_t*>(alloc_int(half_cap));
         cull_[i].min_x2 = static_cast<uint8_t*>(alloc_int(half_cap));
         cull_[i].max_x2 = static_cast<uint8_t*>(alloc_int(half_cap));
     }
-    sverts_ = static_cast<ScreenVert*>(alloc_int(dog_mesh::kVertCount * sizeof(ScreenVert)));
+    sverts_ = static_cast<ScreenVert*>(alloc_int(kMaxVerts * sizeof(ScreenVert)));
     bin_tri_ = static_cast<uint16_t*>(alloc_int(kMaxBinEntries * sizeof(uint16_t)));
 
-    // Keep BOTH mesh vertices AND triangle indices 100% resident in Internal SRAM!
-    const size_t v_bytes = sizeof(dog_mesh::kVerts);
-    const size_t t_bytes = sizeof(dog_mesh::kTris);
+    // Shared active-model SRAM buffers (holds whichever model is selected -> zero extra SRAM for 2 models!)
+    const size_t v_bytes = static_cast<size_t>(kMaxVerts) * sizeof(dog_mesh::PackedVert);
+    const size_t t_bytes = static_cast<size_t>(kMaxTris) * sizeof(dog_mesh::TriIdx);
     sram_tris_  = heap_caps_aligned_alloc(16, t_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     sram_verts_ = heap_caps_aligned_alloc(16, v_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (sram_tris_)  std::memcpy(sram_tris_, dog_mesh::kTris, t_bytes);
-    if (sram_verts_) std::memcpy(sram_verts_, dog_mesh::kVerts, v_bytes);
 
     if (!zbuf_[0] || !zbuf_[1] || !sverts_ || !bin_tri_ || !cull_[0].tri || !cull_[1].tri
         || !cull_[0].min_x2 || !cull_[1].min_x2 || !cull_[0].max_x2 || !cull_[1].max_x2) {
@@ -215,11 +220,40 @@ bool ClayEngine::init() {
         for (int y = y0; y < y0 + h && y < kScreenH; ++y) y_to_sub_[y] = static_cast<uint8_t>(i);
     }
 
-    buildPalettes();
-    ESP_LOGI(kTag, "TurboV5.2-GOURAUD Benchmark ready: %d verts, %d tris, closed-loop 50/50 split + 2C bin, sram=%d/%d, free_int=%u KB",
+    setModel(BenchmarkModel::SankuaiMouse);
+    ESP_LOGI(kTag, "TurboV5.2-GOURAUD Dual-Model ready: Mouse(%dv/%dt) + Frog(%dv/%dt), sram=%d/%d, free_int=%u KB",
              dog_mesh::kVertCount, dog_mesh::kTriCount,
+             frog_mesh::kVertCount, frog_mesh::kTriCount,
              sram_verts_ ? 1 : 0, sram_tris_ ? 1 : 0,
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    return true;
+}
+
+bool ClayEngine::setModel(BenchmarkModel model) {
+    model_ = model;
+    if (model == BenchmarkModel::MilkFrog) {
+        vert_count_ = frog_mesh::kVertCount;
+        tri_count_ = frog_mesh::kTriCount;
+        flash_verts_ = frog_mesh::kVerts;
+        flash_tris_ = frog_mesh::kTris;
+    } else {
+        vert_count_ = dog_mesh::kVertCount;
+        tri_count_ = dog_mesh::kTriCount;
+        flash_verts_ = dog_mesh::kVerts;
+        flash_tris_ = dog_mesh::kTris;
+    }
+    if (sram_verts_) {
+        std::memcpy(sram_verts_, flash_verts_, static_cast<size_t>(vert_count_) * sizeof(dog_mesh::PackedVert));
+    }
+    if (sram_tris_) {
+        std::memcpy(sram_tris_, flash_tris_, static_cast<size_t>(tri_count_) * sizeof(dog_mesh::TriIdx));
+    }
+    for (int i = 0; i < kNumStrips; ++i) {
+        const int cx = (strip_x0_[i] + strip_w_[i] / 2) & ~1;
+        strip_split_x_[i] = static_cast<int16_t>(cx);
+        strip_sx2_[i] = static_cast<uint8_t>(cx >> 1);
+    }
+    buildPalettes(model);
     return true;
 }
 
@@ -247,47 +281,36 @@ void IRAM_ATTR ClayEngine::updateStripSplit(int strip_idx, int32_t c0_us, int32_
     strip_sx2_[strip_idx] = static_cast<uint8_t>(nx >> 1);
 }
 
-void ClayEngine::buildPalettes() {
+void ClayEngine::buildPalettes(BenchmarkModel model) {
     // Smooth 256-level warm-subsurface velvet Gouraud ramps + 16-entry guard pads on both ends!
+    const bool is_frog = (model == BenchmarkModel::MilkFrog);
     for (int i = 0; i < 256; ++i) {
         const float t = static_cast<float>(i) * (1.0f / 255.0f);
-        // 0: Golden Yellow (deep warm orange-gold shadow -> vivid golden yellow -> sunny velvet rim!)
-        {
-            const float r = clampf(155.0f + 115.0f * std::pow(t, 0.55f), 0.0f, 255.0f);
-            const float g = clampf(82.0f  + 156.0f * std::pow(t, 0.88f), 0.0f, 255.0f);
-            const float b = clampf(4.0f   + 36.0f  * (t * t),            0.0f, 255.0f);
-            pal_raw_[0][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
-        }
-        // 1: Velvet Matte Black Nose
-        {
-            const float r = clampf(12.0f + 42.0f * t, 0.0f, 255.0f);
-            const float g = clampf(9.0f  + 30.0f * t, 0.0f, 255.0f);
-            const float b = clampf(8.0f  + 28.0f * t, 0.0f, 255.0f);
-            pal_raw_[1][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
-        }
-        // 2: Crisp Pure White 3D Eye Dome
-        {
-            const float r = clampf(198.0f + 57.0f * t, 0.0f, 255.0f);
-            const float g = clampf(196.0f + 59.0f * t, 0.0f, 255.0f);
-            const float b = clampf(196.0f + 59.0f * t, 0.0f, 255.0f);
-            pal_raw_[2][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
-        }
-        // 3: Pure Solid Matte Black Pupil (ZERO white catchlight!)
-        {
-            const float r = clampf(12.0f + 16.0f * t, 0.0f, 255.0f);
-            const float g = clampf(11.0f + 15.0f * t, 0.0f, 255.0f);
-            const float b = clampf(12.0f + 16.0f * t, 0.0f, 255.0f);
-            pal_raw_[3][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
-        }
-        // 4: Warm Buttercream Belly Oval
-        {
-            const float r = clampf(184.0f + 74.0f  * std::pow(t, 0.60f), 0.0f, 255.0f);
-            const float g = clampf(152.0f + 102.0f * std::pow(t, 0.80f), 0.0f, 255.0f);
-            const float b = clampf(72.0f  + 118.0f * std::pow(t, 1.05f), 0.0f, 255.0f);
-            pal_raw_[4][16 + i] = bswap16(pack565(static_cast<int>(r + 0.5f), static_cast<int>(g + 0.5f), static_cast<int>(b + 0.5f)));
+        auto put = [&](int m, float r, float g, float b) {
+            pal_raw_[m][16 + i] = bswap16(pack565(
+                static_cast<int>(clampf(r, 0.0f, 255.0f) + 0.5f),
+                static_cast<int>(clampf(g, 0.0f, 255.0f) + 0.5f),
+                static_cast<int>(clampf(b, 0.0f, 255.0f) + 0.5f)));
+        };
+        if (!is_frog) {
+            // SANKUAI MOUSE studio palette
+            put(0, 155.0f + 115.0f * std::pow(t, 0.55f), 82.0f + 156.0f * std::pow(t, 0.88f), 4.0f + 36.0f * (t * t));
+            put(1, 12.0f + 42.0f * t, 9.0f + 30.0f * t, 8.0f + 28.0f * t);
+            put(2, 198.0f + 57.0f * t, 196.0f + 59.0f * t, 196.0f + 59.0f * t);
+            put(3, 12.0f + 16.0f * t, 11.0f + 15.0f * t, 12.0f + 16.0f * t);
+            put(4, 184.0f + 74.0f * std::pow(t, 0.60f), 152.0f + 102.0f * std::pow(t, 0.80f), 72.0f + 118.0f * std::pow(t, 1.05f));
+            put(5, 52.0f + 88.0f * std::pow(t, 0.78f), 88.0f + 112.0f * std::pow(t, 0.68f), 36.0f + 66.0f * std::pow(t, 0.90f));
+        } else {
+            // MILK FROG studio palette (exact Meshy 2048x2048 original texture colors!)
+            put(0, 150.0f + 108.0f * std::pow(t, 0.56f), 116.0f + 124.0f * std::pow(t, 0.78f), 32.0f + 74.0f * std::pow(t, 1.05f));
+            put(1, 24.0f + 68.0f * std::pow(t, 0.80f), 16.0f + 48.0f * std::pow(t, 0.85f), 7.0f + 24.0f * std::pow(t, 0.95f));
+            put(2, 202.0f + 53.0f * t, 204.0f + 51.0f * t, 198.0f + 57.0f * t);
+            put(3, 8.0f + 14.0f * t, 8.0f + 13.0f * t, 9.0f + 14.0f * t);
+            put(4, 174.0f + 80.0f * std::pow(t, 0.60f), 152.0f + 92.0f * std::pow(t, 0.72f), 124.0f + 102.0f * std::pow(t, 0.86f));
+            put(5, 52.0f + 88.0f * std::pow(t, 0.78f), 88.0f + 112.0f * std::pow(t, 0.68f), 36.0f + 66.0f * std::pow(t, 0.90f));
         }
     }
-    for (int m = 0; m < 5; ++m) {
+    for (int m = 0; m < 6; ++m) {
         for (int g = 0; g < 16; ++g) {
             pal_raw_[m][g] = pal_raw_[m][16];
             pal_raw_[m][272 + g] = pal_raw_[m][271];
@@ -349,7 +372,8 @@ void IRAM_ATTR ClayEngine::transformVertsRange(int start_idx, int end_idx) {
     const float cx = kScreenW * 0.5f;
     const float cy_scr = kScreenH * 0.515f;
     const dog_mesh::PackedVert* const kv = sram_verts_
-        ? static_cast<const dog_mesh::PackedVert*>(sram_verts_) : dog_mesh::kVerts;
+        ? static_cast<const dog_mesh::PackedVert*>(sram_verts_)
+        : static_cast<const dog_mesh::PackedVert*>(flash_verts_);
     ScreenVert* const sv_arr = sverts_;
 
     for (int i = start_idx; i < end_idx; ++i) {
@@ -397,7 +421,9 @@ void IRAM_ATTR ClayEngine::cullTrianglesInterleaved(int worker_id) {
 
     const ScreenVert* const sv = sverts_;
     const dog_mesh::TriIdx* const kt = sram_tris_
-        ? static_cast<const dog_mesh::TriIdx*>(sram_tris_) : dog_mesh::kTris;
+        ? static_cast<const dog_mesh::TriIdx*>(sram_tris_)
+        : static_cast<const dog_mesh::TriIdx*>(flash_tris_);
+    const int n_tris = tri_count_;
     const uint8_t* const y2s = y_to_sub_;
     const uint8_t* const sx2 = strip_sx2_;
     const int16_t* const sx_arr = strip_split_x_;
@@ -408,7 +434,7 @@ void IRAM_ATTR ClayEngine::cullTrianglesInterleaved(int worker_id) {
     uint8_t* const out_mx2 = cb.max_x2;
     int n_vis = 0;
 
-    for (int ti = (worker_id & 1); ti < dog_mesh::kTriCount; ti += 2) {
+    for (int ti = (worker_id & 1); ti < n_tris; ti += 2) {
         const dog_mesh::TriIdx t = kt[ti];
         const ScreenVert& v0 = sv[t.a];
         const ScreenVert& v1 = sv[t.b];
@@ -553,7 +579,8 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
 
     const ScreenVert* const sv = sverts_;
     const dog_mesh::TriIdx* const kt = sram_tris_
-        ? static_cast<const dog_mesh::TriIdx*>(sram_tris_) : dog_mesh::kTris;
+        ? static_cast<const dog_mesh::TriIdx*>(sram_tris_)
+        : static_cast<const dog_mesh::TriIdx*>(flash_tris_);
 
     for (int bi = b_start; bi < b_end; ++bi) {
         const dog_mesh::TriIdx tri = kt[bin_tri_[bi]];
@@ -606,7 +633,7 @@ void IRAM_ATTR ClayEngine::renderSubStrip(int core_id, int tile_idx, int x0, int
         const int32_t dl_dx = static_cast<int32_t>(dl_dx_f * 65536.0f);
         const int32_t dl_dy = static_cast<int32_t>(dl_dy_f * 65536.0f);
 
-        const uint16_t* const pal = &pal_raw_[va.mat < 5 ? va.mat : 0][16];
+        const uint16_t* const pal = &pal_raw_[va.mat < 6 ? va.mat : 0][16];
 
         const float dx02 = (p2->sx - p0->sx) / dy02;
         const float x_mid = p0->sx + (p1->sy - p0->sy) * dx02;
