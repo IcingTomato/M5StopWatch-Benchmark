@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SANKUAI MOUSE — WebAssembly 3D Benchmark</title>
+  <title>M5StopWatch 3D Benchmark — SANKUAI MOUSE / MILK FROG (WASM)</title>
   <style>
     :root {
       --bg: #07080c;
@@ -270,6 +270,39 @@
       margin-bottom: 8px;
     }
 
+    .model-switch {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      padding: 4px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .model-tab {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 9px 10px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .model-tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+
+    .model-tab.active {
+      background: linear-gradient(135deg, rgba(255, 214, 72, 0.22), rgba(255, 170, 29, 0.12));
+      border-color: rgba(255, 214, 72, 0.55);
+      color: var(--gold);
+      box-shadow: 0 4px 14px rgba(255, 190, 40, 0.12);
+    }
+
     .btn-row {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -380,7 +413,7 @@
   <main class="layout">
     <section class="watch-stage" aria-label="M5StopWatch Round AMOLED Viewport">
       <div class="hw-btn-anchor anchor-a">
-        <button class="hw-btn btn-a" id="hwBtnA" title="BtnA (黄键 / 左上): 切换渲染模式 (RGB565 / 24-bit / Wireframe)"></button>
+        <button class="hw-btn btn-a" id="hwBtnA" title="BtnA (黄键 / 左上): 一键切换 SANKUAI MOUSE / MILK FROG"></button>
       </div>
       <div class="hw-btn-anchor anchor-b">
         <button class="hw-btn btn-b" id="hwBtnB" title="BtnB (蓝键 / 右上): 恢复自动旋转 / 切换 HUD"></button>
@@ -404,10 +437,15 @@
           <span class="badge">UTAH TEAPOT STYLE</span>
           <span class="badge green" id="wasmBadge">WASM LOADING...</span>
         </div>
-        <h1 class="title">SANKUAI MOUSE 3D</h1>
+        <h1 class="title" id="panelTitle">SANKUAI MOUSE 3D</h1>
         <p class="subtitle">
-          直接编译自 ESP32-S3 原版 C++ 软光栅管线与 2,700 面弧度补偿网格（纯 WebAssembly，零 WebGL / 零外部依赖）。拖拽表盘可自由观察。
+          直接编译自 ESP32-S3 原版 C++ 软光栅管线，内置 2,700 面弧度补偿双模型（纯 WebAssembly，零 WebGL / 零依赖）。按表盘黄键 <strong>BtnA</strong> 或下方按钮一键切换。
         </p>
+      </div>
+
+      <div class="model-switch" role="tablist" aria-label="Benchmark Model">
+        <button class="model-tab active" data-model="0" id="tabMouse">SANKUAI MOUSE</button>
+        <button class="model-tab" data-model="1" id="tabFrog">MILK FROG</button>
       </div>
 
       <div id="errBox" class="status-err"></div>
@@ -472,6 +510,7 @@
       const canvas = document.getElementById('screen');
       const ctx = canvas.getContext('2d', { alpha: true, willReadFrequently: false });
       const errBox = document.getElementById('errBox');
+      const panelTitle = document.getElementById('panelTitle');
       const wasmBadge = document.getElementById('wasmBadge');
       const statFps = document.getElementById('statFps');
       const statUncapped = document.getElementById('statUncapped');
@@ -487,6 +526,7 @@
       const btnBench = document.getElementById('btnBench');
       const benchBox = document.getElementById('benchBox');
       const modeButtons = Array.from(document.querySelectorAll('[data-mode]'));
+      const modelButtons = Array.from(document.querySelectorAll('[data-model]'));
 
       function showError(msg) {
         errBox.textContent = msg;
@@ -512,8 +552,6 @@
       wasm.wasm_init();
       const W = wasm.wasm_width();
       const H = wasm.wasm_height();
-      const totalVerts = wasm.wasm_vert_count();
-      const totalTris = wasm.wasm_tri_count();
       const fbPtr = wasm.wasm_fb_ptr();
 
       // Zero-copy view directly into WASM linear memory!
@@ -521,9 +559,11 @@
       const imgData = new ImageData(fbView, W, H);
 
       wasmBadge.textContent = `WASM ${(wasmBytesLen / 1024).toFixed(1)} KB · 0 IMPORTS`;
-      statTotalTris.textContent = `/ ${totalTris} tris (${totalVerts}v)`;
 
       // Benchmark camera & state (matches main.cpp Utah-Teapot orbit & inertia!)
+      let activeModel = 0; // 0 = SANKUAI MOUSE, 1 = MILK FROG
+      let totalVerts = wasm.wasm_vert_count();
+      let totalTris = wasm.wasm_tri_count();
       let yaw = 0.0;
       let pitch = 0.14;
       let yawVel = 0.0;
@@ -538,11 +578,23 @@
       let lastY = 0;
       let lastDragT = 0;
 
+      function setModel(id) {
+        activeModel = wasm.wasm_set_model(id & 1);
+        totalVerts = wasm.wasm_vert_count();
+        totalTris = wasm.wasm_tri_count();
+        panelTitle.textContent = activeModel === 1 ? 'MILK FROG 3D' : 'SANKUAI MOUSE 3D';
+        statTotalTris.textContent = `/ ${totalTris} tris (${totalVerts}v)`;
+        syncUi();
+      }
+
       function syncUi() {
         btnSpin.textContent = `Auto Orbit: ${autoSpin ? 'ON' : 'OFF'}`;
         btnSpin.classList.toggle('active', autoSpin);
         btnHud.textContent = `Watch HUD: ${showHud ? 'ON' : 'OFF'}`;
         btnHud.classList.toggle('active', showHud);
+        modelButtons.forEach((b) => {
+          b.classList.toggle('active', Number(b.dataset.model) === activeModel);
+        });
         modeButtons.forEach((b) => {
           const m = b.dataset.mode;
           const active =
@@ -553,6 +605,10 @@
           b.classList.toggle('active', active);
         });
       }
+
+      modelButtons.forEach((b) => {
+        b.addEventListener('click', () => setModel(Number(b.dataset.model)));
+      });
 
       modeButtons.forEach((b) => {
         b.addEventListener('click', () => {
@@ -594,14 +650,9 @@
         syncUi();
       });
 
-      // Physical Watch Buttons
+      // Physical Watch Buttons (matching M5StopWatch hardware 1:1!)
       document.getElementById('hwBtnA').addEventListener('click', () => {
-        // Cycle RGB565 -> 24-bit -> Solid+Wire -> Wireframe
-        if (modeFlags === 1) modeFlags = 0;
-        else if (modeFlags === 0) modeFlags = 3;
-        else if (modeFlags === 3) modeFlags = 4;
-        else modeFlags = 1;
-        syncUi();
+        setModel(activeModel ^ 1);
       });
 
       document.getElementById('hwBtnB').addEventListener('click', () => {
@@ -682,8 +733,9 @@
           const mTrisPerSec = (totalTris * fps) / 1e6;
           const ratioEsp = fps / 100.7;
 
+          const mdlName = activeModel === 1 ? 'MILK FROG' : 'SANKUAI MOUSE';
           benchBox.innerHTML =
-            `<strong>500-FRAME WASM STRESS RESULT</strong><br>` +
+            `<strong>500-FRAME STRESS · ${mdlName}</strong><br>` +
             `Speed  : <strong>${fps.toFixed(1)} FPS</strong> (${msPerFrame.toFixed(3)} ms/f)<br>` +
             `Rate   : ${mTrisPerSec.toFixed(2)} MTris/s (avg ${(sumVis / N).toFixed(0)} vis)<br>` +
             `vs MCU : <strong>${ratioEsp.toFixed(1)}×</strong> ESP32-S3 (100.7 FPS @ 240MHz)`;
@@ -702,7 +754,7 @@
       let smoothWasmMs = 0;
       let uiAccum = 0;
 
-      syncUi();
+      setModel(0);
 
       function tick(now) {
         const dt = Math.max(0.001, Math.min(0.08, (now - prevT) * 0.001));

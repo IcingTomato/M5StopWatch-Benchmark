@@ -1,10 +1,11 @@
-// Standalone WebAssembly port of the M5StopWatch SANKUAI MOUSE 3D Benchmark
-// Reuses the exact 2,700-tri curvature-compensated mesh (../main/dog_mesh.h),
-// exact 1D velvet Gouraud lighting + baked cavity AO + Fresnel rim,
+// Standalone WebAssembly port of the M5StopWatch Dual-Model 3D Benchmark
+// Supports SANKUAI MOUSE (2,700 tris) + MILK FROG (2,700 tris) with one-click switching!
+// Reuses ../main/dog_mesh.h and ../main/frog_mesh.h, exact 1D velvet Gouraud lighting,
 // exact 468x466 round CO5300 AMOLED geometry, and exact 5x7 bitmap HUD.
 // Compiles freestanding with clang++ --target=wasm32 -O3 -nostdlib (zero JS imports!).
 
 #include "../main/dog_mesh.h"
+#include "../main/frog_mesh.h"
 
 extern "C" {
 
@@ -201,14 +202,18 @@ struct ScreenVert {
     uint8_t mat;
 };
 
+constexpr int kMaxVerts = (dog_mesh::kVertCount > frog_mesh::kVertCount)
+                              ? dog_mesh::kVertCount : frog_mesh::kVertCount;
+
 // Static linear-memory buffers (zero heap allocator needed!)
 alignas(16) uint32_t g_fb[kScreenW * kScreenH];
 alignas(16) uint16_t g_zbuf[kScreenW * kScreenH];
-alignas(16) ScreenVert g_sv[dog_mesh::kVertCount];
+alignas(16) ScreenVert g_sv[kMaxVerts];
 
-// Guarded 5 x (16+256+16) LUTs: [0] = exact CO5300 RGB565, [1] = smooth 24-bit RGBA
-uint32_t g_pal565[5][288];
-uint32_t g_pal888[5][288];
+// Guarded [model][6][16+256+16] LUTs: 0=SankuaiMouse, 1=MilkFrog
+uint32_t g_pal565[2][6][288];
+uint32_t g_pal888[2][6][288];
+int g_model = 0; // 0 = SANKUAI MOUSE, 1 = MILK FROG
 
 // Round CO5300 AMOLED circular span bounds per row
 int16_t g_row_x0[kScreenH];
@@ -218,40 +223,37 @@ bool g_initialized = false;
 static void build_palettes() {
     for (int i = 0; i < 256; ++i) {
         const float t = static_cast<float>(i) * (1.0f / 255.0f);
-        auto set_entry = [&](int m, float rf, float gf, float bf) {
+        auto set_entry = [&](int mdl, int m, float rf, float gf, float bf) {
             const int r = static_cast<int>(clampf(rf, 0.0f, 255.0f) + 0.5f);
             const int g = static_cast<int>(clampf(gf, 0.0f, 255.0f) + 0.5f);
             const int b = static_cast<int>(clampf(bf, 0.0f, 255.0f) + 0.5f);
-            g_pal565[m][16 + i] = pack_rgb565_exact(r, g, b);
-            g_pal888[m][16 + i] = pack_rgba(r, g, b, 255);
+            g_pal565[mdl][m][16 + i] = pack_rgb565_exact(r, g, b);
+            g_pal888[mdl][m][16 + i] = pack_rgba(r, g, b, 255);
         };
-        // 0: Golden Yellow
-        set_entry(0, 155.0f + 115.0f * fs_powf(t, 0.55f),
-                     82.0f  + 156.0f * fs_powf(t, 0.88f),
-                     4.0f   + 36.0f  * (t * t));
-        // 1: Velvet Matte Black Nose
-        set_entry(1, 12.0f + 42.0f * t,
-                     9.0f  + 30.0f * t,
-                     8.0f  + 28.0f * t);
-        // 2: Crisp Pure White 3D Eye Dome
-        set_entry(2, 198.0f + 57.0f * t,
-                     196.0f + 59.0f * t,
-                     196.0f + 59.0f * t);
-        // 3: Pure Solid Matte Black Pupil (zero catchlight)
-        set_entry(3, 12.0f + 16.0f * t,
-                     11.0f + 15.0f * t,
-                     12.0f + 16.0f * t);
-        // 4: Warm Buttercream Belly Oval
-        set_entry(4, 184.0f + 74.0f  * fs_powf(t, 0.60f),
-                     152.0f + 102.0f * fs_powf(t, 0.80f),
-                     72.0f  + 118.0f * fs_powf(t, 1.05f));
+        // Model 0: SANKUAI MOUSE
+        set_entry(0, 0, 155.0f + 115.0f * fs_powf(t, 0.55f), 82.0f + 156.0f * fs_powf(t, 0.88f), 4.0f + 36.0f * (t * t));
+        set_entry(0, 1, 12.0f + 42.0f * t, 9.0f + 30.0f * t, 8.0f + 28.0f * t);
+        set_entry(0, 2, 198.0f + 57.0f * t, 196.0f + 59.0f * t, 196.0f + 59.0f * t);
+        set_entry(0, 3, 12.0f + 16.0f * t, 11.0f + 15.0f * t, 12.0f + 16.0f * t);
+        set_entry(0, 4, 184.0f + 74.0f * fs_powf(t, 0.60f), 152.0f + 102.0f * fs_powf(t, 0.80f), 72.0f + 118.0f * fs_powf(t, 1.05f));
+        set_entry(0, 5, 52.0f + 88.0f * fs_powf(t, 0.78f), 88.0f + 112.0f * fs_powf(t, 0.68f), 36.0f + 66.0f * fs_powf(t, 0.90f));
+
+        // Model 1: MILK FROG (exact Meshy 2048x2048 original texture palette!)
+        set_entry(1, 0, 150.0f + 108.0f * fs_powf(t, 0.56f), 116.0f + 124.0f * fs_powf(t, 0.78f), 32.0f + 74.0f * fs_powf(t, 1.05f));
+        set_entry(1, 1, 24.0f + 68.0f * fs_powf(t, 0.80f), 16.0f + 48.0f * fs_powf(t, 0.85f), 7.0f + 24.0f * fs_powf(t, 0.95f));
+        set_entry(1, 2, 202.0f + 53.0f * t, 204.0f + 51.0f * t, 198.0f + 57.0f * t);
+        set_entry(1, 3, 8.0f + 14.0f * t, 8.0f + 13.0f * t, 9.0f + 14.0f * t);
+        set_entry(1, 4, 174.0f + 80.0f * fs_powf(t, 0.60f), 152.0f + 92.0f * fs_powf(t, 0.72f), 124.0f + 102.0f * fs_powf(t, 0.86f));
+        set_entry(1, 5, 52.0f + 88.0f * fs_powf(t, 0.78f), 88.0f + 112.0f * fs_powf(t, 0.68f), 36.0f + 66.0f * fs_powf(t, 0.90f));
     }
-    for (int m = 0; m < 5; ++m) {
-        for (int g = 0; g < 16; ++g) {
-            g_pal565[m][g]       = g_pal565[m][16];
-            g_pal565[m][272 + g] = g_pal565[m][271];
-            g_pal888[m][g]       = g_pal888[m][16];
-            g_pal888[m][272 + g] = g_pal888[m][271];
+    for (int mdl = 0; mdl < 2; ++mdl) {
+        for (int m = 0; m < 6; ++m) {
+            for (int g = 0; g < 16; ++g) {
+                g_pal565[mdl][m][g]       = g_pal565[mdl][m][16];
+                g_pal565[mdl][m][272 + g] = g_pal565[mdl][m][271];
+                g_pal888[mdl][m][g]       = g_pal888[mdl][m][16];
+                g_pal888[mdl][m][272 + g] = g_pal888[mdl][m][271];
+            }
         }
     }
 }
@@ -472,11 +474,20 @@ int wasm_width() { return kScreenW; }
 WASM_EXPORT("wasm_height")
 int wasm_height() { return kScreenH; }
 
+WASM_EXPORT("wasm_set_model")
+int wasm_set_model(int model_id) {
+    g_model = (model_id & 1);
+    return g_model;
+}
+
+WASM_EXPORT("wasm_get_model")
+int wasm_get_model() { return g_model; }
+
 WASM_EXPORT("wasm_vert_count")
-int wasm_vert_count() { return dog_mesh::kVertCount; }
+int wasm_vert_count() { return g_model ? frog_mesh::kVertCount : dog_mesh::kVertCount; }
 
 WASM_EXPORT("wasm_tri_count")
-int wasm_tri_count() { return dog_mesh::kTriCount; }
+int wasm_tri_count() { return g_model ? frog_mesh::kTriCount : dog_mesh::kTriCount; }
 
 // Renders one full 468x466 frame into g_fb (RGBA8888).
 // mode_flags bit0: rgb565 hardware quantization (1=CO5300 exact RGB565, 0=24-bit RGBA)
@@ -543,8 +554,13 @@ int wasm_render(float yaw_rad, float pitch_rad, int fps10, int show_hud, int mod
     const float cx_scr = kScreenW * 0.5f;
     const float cy_scr = kScreenH * 0.515f;
 
-    for (int i = 0; i < dog_mesh::kVertCount; ++i) {
-        const dog_mesh::PackedVert v = dog_mesh::kVerts[i];
+    const dog_mesh::PackedVert* const verts = g_model ? frog_mesh::kVerts : dog_mesh::kVerts;
+    const dog_mesh::TriIdx* const tris      = g_model ? frog_mesh::kTris  : dog_mesh::kTris;
+    const int n_verts = g_model ? frog_mesh::kVertCount : dog_mesh::kVertCount;
+    const int n_tris  = g_model ? frog_mesh::kTriCount  : dog_mesh::kTriCount;
+
+    for (int i = 0; i < n_verts; ++i) {
+        const dog_mesh::PackedVert v = verts[i];
         const float x = static_cast<float>(v.x);
         const float y = static_cast<float>(v.y);
         const float z = static_cast<float>(v.z);
@@ -578,11 +594,11 @@ int wasm_render(float yaw_rad, float pitch_rad, int fps10, int show_hud, int mod
     const bool use_565 = (mode_flags & 1) != 0;
     const bool show_wire = (mode_flags & 2) != 0;
     const bool wire_only = (mode_flags & 4) != 0;
-    const uint32_t (*pal_table)[288] = use_565 ? g_pal565 : g_pal888;
+    const uint32_t (*pal_table)[288] = use_565 ? g_pal565[g_model] : g_pal888[g_model];
     int vis_tris = 0;
 
-    for (int ti = 0; ti < dog_mesh::kTriCount; ++ti) {
-        const dog_mesh::TriIdx tri = dog_mesh::kTris[ti];
+    for (int ti = 0; ti < n_tris; ++ti) {
+        const dog_mesh::TriIdx tri = tris[ti];
         const ScreenVert& va = g_sv[tri.a];
         const ScreenVert& vb = g_sv[tri.b];
         const ScreenVert& vc = g_sv[tri.c];
@@ -636,7 +652,7 @@ int wasm_render(float yaw_rad, float pitch_rad, int fps10, int show_hud, int mod
             const int32_t dl_dx = static_cast<int32_t>(dl_dx_f * 65536.0f);
             const int32_t dl_dy = static_cast<int32_t>(dl_dy_f * 65536.0f);
 
-            const uint32_t* const pal = &pal_table[va.mat < 5 ? va.mat : 0][16];
+            const uint32_t* const pal = &pal_table[va.mat < 6 ? va.mat : 0][16];
 
             const float dx02 = (p2->sx - p0->sx) / dy02;
             const float x_mid = p0->sx + (p1->sy - p0->sy) * dx02;
@@ -681,8 +697,8 @@ int wasm_render(float yaw_rad, float pitch_rad, int fps10, int show_hud, int mod
     // Optional wireframe overlay / hologram pass (reuses Z-buffer for clean hidden-line removal!)
     if (show_wire || wire_only) {
         const uint32_t wire_col = wire_only ? pack_rgba(255, 214, 72, 255) : pack_rgba(40, 24, 6, 255);
-        for (int ti = 0; ti < dog_mesh::kTriCount; ++ti) {
-            const dog_mesh::TriIdx tri = dog_mesh::kTris[ti];
+        for (int ti = 0; ti < n_tris; ++ti) {
+            const dog_mesh::TriIdx tri = tris[ti];
             const ScreenVert& va = g_sv[tri.a];
             const ScreenVert& vb = g_sv[tri.b];
             const ScreenVert& vc = g_sv[tri.c];
@@ -700,7 +716,7 @@ int wasm_render(float yaw_rad, float pitch_rad, int fps10, int show_hud, int mod
         const uint32_t gold = pack_rgba(255, 214, 72);
         const uint32_t dim  = pack_rgba(148, 156, 170);
         const uint32_t mint = pack_rgba(120, 255, 168);
-        draw_hud_text(34, 2, "SANKUAI MOUSE", gold);
+        draw_hud_text(34, 2, g_model ? "MILK FROG" : "SANKUAI MOUSE", gold);
         draw_hud_text(54, 1, use_565 ? "2700 TRIS  WASM 565" : "2700 TRIS  WASM 888", dim);
         char fps_buf[20];
         format_fps_text(fps10, fps_buf);
