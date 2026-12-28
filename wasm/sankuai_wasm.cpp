@@ -718,7 +718,16 @@ int wasm_render(float yaw_rad, float pitch_rad, int fps10, int show_hud, int mod
         const uint32_t dim  = pack_rgba(148, 156, 170);
         const uint32_t mint = pack_rgba(120, 255, 168);
         draw_hud_text(34, 2, g_model ? "MILK FROG" : "SANKUAI MOUSE", gold);
-        draw_hud_text(54, 1, use_565 ? "2700 TRIS  WASM 565" : "2700 TRIS  WASM 888", dim);
+        char sub_buf[28];
+        int p = 0;
+        int nt = n_tris;
+        char dtmp[8]; int dn = 0;
+        while (nt > 0 && dn < 7) { dtmp[dn++] = static_cast<char>('0' + (nt % 10)); nt /= 10; }
+        for (int i = dn - 1; i >= 0; --i) sub_buf[p++] = dtmp[i];
+        const char* tail = use_565 ? " TRIS  WASM 565" : " TRIS  WASM 888";
+        for (int i = 0; tail[i]; ++i) sub_buf[p++] = tail[i];
+        sub_buf[p] = '\0';
+        draw_hud_text(54, 1, sub_buf, dim);
         char fps_buf[20];
         format_fps_text(fps10, fps_buf);
         draw_hud_text(412, 2, fps_buf, mint);
