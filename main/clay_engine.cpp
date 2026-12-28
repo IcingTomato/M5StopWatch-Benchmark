@@ -301,13 +301,23 @@ void ClayEngine::buildPalettes(BenchmarkModel model) {
             put(4, 184.0f + 74.0f * std::pow(t, 0.60f), 152.0f + 102.0f * std::pow(t, 0.80f), 72.0f + 118.0f * std::pow(t, 1.05f));
             put(5, 52.0f + 88.0f * std::pow(t, 0.78f), 88.0f + 112.0f * std::pow(t, 0.68f), 36.0f + 66.0f * std::pow(t, 0.90f));
         } else {
-            // MILK FROG studio palette (exact Meshy 2048x2048 original texture colors!)
-            put(0, 150.0f + 108.0f * std::pow(t, 0.56f), 116.0f + 124.0f * std::pow(t, 0.78f), 32.0f + 74.0f * std::pow(t, 1.05f));
+            // MILK FROG studio palette with seamless airbrushed yellow -> caramel -> chocolate -> espresso limbs!
+            if (i <= 68) {
+                const float u = static_cast<float>(i) * (1.0f / 68.0f);
+                put(0, 22.0f + 78.0f * std::pow(u, 0.85f), 14.0f + 54.0f * std::pow(u, 0.88f), 7.0f + 22.0f * std::pow(u, 0.95f));
+            } else if (i <= 136) {
+                const float u = static_cast<float>(i - 68) * (1.0f / 68.0f);
+                const float s = u * u * (3.0f - 2.0f * u);
+                put(0, 100.0f + 98.0f * s, 68.0f + 82.0f * s, 29.0f + 27.0f * s);
+            } else {
+                const float u = static_cast<float>(i - 136) * (1.0f / 119.0f);
+                put(0, 198.0f + 57.0f * std::pow(u, 0.58f), 150.0f + 84.0f * std::pow(u, 0.78f), 56.0f + 70.0f * std::pow(u, 1.15f));
+            }
             put(1, 24.0f + 68.0f * std::pow(t, 0.80f), 16.0f + 48.0f * std::pow(t, 0.85f), 7.0f + 24.0f * std::pow(t, 0.95f));
             put(2, 202.0f + 53.0f * t, 204.0f + 51.0f * t, 198.0f + 57.0f * t);
             put(3, 8.0f + 14.0f * t, 8.0f + 13.0f * t, 9.0f + 14.0f * t);
-            put(4, 174.0f + 80.0f * std::pow(t, 0.60f), 152.0f + 92.0f * std::pow(t, 0.72f), 124.0f + 102.0f * std::pow(t, 0.86f));
-            put(5, 52.0f + 88.0f * std::pow(t, 0.78f), 88.0f + 112.0f * std::pow(t, 0.68f), 36.0f + 66.0f * std::pow(t, 0.90f));
+            put(4, 184.0f + 70.0f * std::pow(t, 0.58f), 152.0f + 78.0f * std::pow(t, 0.72f), 120.0f + 84.0f * std::pow(t, 0.88f));
+            put(5, 56.0f + 92.0f * std::pow(t, 0.76f), 96.0f + 114.0f * std::pow(t, 0.66f), 40.0f + 70.0f * std::pow(t, 0.88f));
         }
     }
     for (int m = 0; m < 6; ++m) {
@@ -320,6 +330,7 @@ void ClayEngine::buildPalettes(BenchmarkModel model) {
 
 void ClayEngine::beginPrepare(const AnimState& anim) {
     xf_.t_start_us = esp_timer_get_time();
+    xf_.is_frog = (model_ == BenchmarkModel::MilkFrog);
 
     const float yaw = anim.yaw_rad;
     const float pitch = clampf(anim.pitch_rad, -0.70f, 0.85f);
@@ -400,7 +411,17 @@ void IRAM_ATTR ClayEngine::transformVertsRange(int start_idx, int end_idx) {
         // Combine key + soft fill + velvety rim + baked studio AO [0.58..1.0] into smooth 0..255 index!
         const float ao255 = 147.9f + static_cast<float>(v.ao) * 0.42f;
         const float lum255 = (ndl * ndl * 0.62f + ndl * 0.24f + fill * 0.08f + rim * 0.16f) * ao255;
-        const int lit = clampi(static_cast<int>(lum255 + 0.5f), 0, 255);
+        int lit;
+        if (xf.is_frog && v.mat == 0) {
+            // Seamless airbrushed yellow -> caramel -> chocolate -> espresso gradient via per-vertex `v.part`!
+            const float base_lum = clampf(lum255 * (1.0f / 255.0f), 0.0f, 1.0f);
+            const float tb = static_cast<float>(v.part) * (1.0f / 255.0f);
+            const float lo = 126.0f - 122.0f * tb;
+            const float spn = 129.0f - 65.0f * tb;
+            lit = clampi(static_cast<int>(lo + spn * base_lum + 0.5f), 0, 255);
+        } else {
+            lit = clampi(static_cast<int>(lum255 + 0.5f), 0, 255);
+        }
         const float zn = clampf((z_cam - 1.5f) * (30000.0f / 4.0f), 0.0f, 30000.0f);
 
         ScreenVert& sv = sv_arr[i];

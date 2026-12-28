@@ -120,6 +120,7 @@ private:
         float lf_x, lf_y, lf_z;
         float lv_x, lv_y, lv_z;
         int64_t t_start_us;
+        bool is_frog;
     } xf_{};
 
     int16_t strip_x0_[kNumStrips] = {};

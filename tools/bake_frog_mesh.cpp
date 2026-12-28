@@ -166,22 +166,24 @@ void decimateQEM(std::vector<Vec3>& verts, std::vector<IndexedTri>& tris, std::v
         double d = -static_cast<double>(dot(fn, verts[t.a]));
 
         // Silhouette-first curvature-adaptive QEM weighting:
-        // QEM plane error scales as 1/r^2, so tiny finger/toe crevices naturally have ~200x raw error vs
-        // the giant round belly/back/thighs. Strongly rebalance so round silhouettes get silky smooth arcs!
+        // No hard wrist/ankle seam anymore! Body + limbs share continuous yellow->brown gradient (`part`),
+        // so QEM distributes polygons super smoothly across round head, belly, thighs, wrists & fingers!
         double avgC = (static_cast<double>(hiCurv[t.a]) + hiCurv[t.b] + hiCurv[t.c]) * (1.0 / 3.0);
         double w = 1.0;
         const Vec3& p = verts[t.a];
-        if (triCls[ti] == 2) {
-            // Sweet-spot weight (~540-580 tris): keeps all 4 kung-fu fingers & webbed toes crisp while
-            // leaving ~2,040 silky triangles for the round yellow body, head, back, thighs & belly!
-            w = 0.24 + std::min(0.90, avgC * 650.0);
+        bool inFingerOrToe = (p.y < -0.56f)
+                          || (p.x < -0.40f && p.y > 0.14f)
+                          || (p.x > 0.10f && p.x < 0.34f && p.y > -0.10f && p.y < 0.20f && p.z > 0.20f);
+        if (inFingerOrToe) {
+            // Keep all 4 kung-fu fingers & webbed toes crisp (~450-500 tris) without starving the round torso!
+            w = 0.28 + std::min(1.0, avgC * 700.0);
         } else if (triCls[ti] == 1) {
-            // Giant round milky-white belly: ~360-420 silky triangles!
-            w = 32.0 + std::min(28.0, avgC * 12000.0);
+            // Giant round warm cream belly: silky spherical arc!
+            w = 28.0 + std::min(28.0, avgC * 12000.0);
         } else {
-            // Round yellow head, shoulders, back, butt, thighs & arms: ~1,750 silky triangles!
+            // Round yellow head, cheeks, shoulders, back, butt, thighs, wrists & ankles!
             w = 20.0 + std::min(36.0, avgC * 14000.0);
-            if (p.y > 0.35f) w *= 1.4; // extra-round head & cheeks!
+            if (p.y > 0.35f) w *= 1.45;
         }
 
         Q[t.a].addPlane(fn.x, fn.y, fn.z, d, w);
@@ -301,7 +303,8 @@ void decimateQEM(std::vector<Vec3>& verts, std::vector<IndexedTri>& tris, std::v
         }
         // Strong edge-length regularizer prevents long flat polygonal chords on the big round torso/belly/back!
         float eLen = length(pv - pu);
-        double reg = ((vClsMask[u] | vClsMask[v]) == 4u) ? 2e-6 : 6e-5;
+        bool inTip = (pu.y < -0.56f) || (pu.x < -0.40f && pu.y > 0.14f);
+        double reg = inTip ? 2e-6 : 6e-5;
         outCost += static_cast<double>(eLen * eLen) * reg;
         return true;
     };
@@ -597,11 +600,28 @@ void renderGouraudPreview(const std::vector<OutVert>& verts, const std::vector<I
     };
     for (int i = 0; i < 256; ++i) {
         float t = static_cast<float>(i) / 255.0f;
-        // 0: Warm Banana/Milk-Frog Yellow (softer lemon-gold than Sankuai Mouse!)
-        pal[0][i] = quant565(150.0f + 108.0f * std::pow(t, 0.56f),
-                             116.0f + 124.0f * std::pow(t, 0.78f),
-                             32.0f  + 74.0f  * std::pow(t, 1.05f));
-        // 1: Dark Chocolate-Brown Hands & Webbed Feet
+        // 0: Seamless Frog Body + Airbrushed Limbs ramp!
+        //    [0..68]   : Deep espresso tips -> rich milk-chocolate hands & webbed feet
+        //    [68..136] : Smooth airbrushed caramel/ochre transition across wrists & ankles
+        //    [136..255]: Warm golden-yellow shadow -> sunny banana-yellow -> soft creamy highlight
+        if (i <= 68) {
+            float u = static_cast<float>(i) / 68.0f;
+            pal[0][i] = quant565(22.0f + 78.0f * std::pow(u, 0.85f),
+                                 14.0f + 54.0f * std::pow(u, 0.88f),
+                                  7.0f + 22.0f * std::pow(u, 0.95f));
+        } else if (i <= 136) {
+            float u = static_cast<float>(i - 68) / 68.0f;
+            float s = u * u * (3.0f - 2.0f * u);
+            pal[0][i] = quant565(100.0f + 98.0f * s,
+                                  68.0f + 82.0f * s,
+                                  29.0f + 27.0f * s);
+        } else {
+            float u = static_cast<float>(i - 136) / 119.0f;
+            pal[0][i] = quant565(198.0f + 57.0f * std::pow(u, 0.58f),
+                                 150.0f + 84.0f * std::pow(u, 0.78f),
+                                  56.0f + 70.0f * std::pow(u, 1.15f));
+        }
+        // 1: Unused for frog (kept for mouse nose)
         pal[1][i] = quant565(24.0f + 68.0f * std::pow(t, 0.80f),
                              16.0f + 48.0f * std::pow(t, 0.85f),
                              7.0f  + 24.0f * std::pow(t, 0.95f));
@@ -609,14 +629,14 @@ void renderGouraudPreview(const std::vector<OutVert>& verts, const std::vector<I
         pal[2][i] = quant565(202.0f + 53.0f * t, 204.0f + 51.0f * t, 198.0f + 57.0f * t);
         // 3: Solid Matte Black Frog Pupil
         pal[3][i] = quant565(8.0f + 14.0f * t, 8.0f + 13.0f * t, 9.0f + 14.0f * t);
-        // 4: Warm Milky-White Belly Oval
-        pal[4][i] = quant565(174.0f + 80.0f * std::pow(t, 0.60f),
-                             152.0f + 92.0f * std::pow(t, 0.72f),
-                             124.0f + 102.0f * std::pow(t, 0.86f));
+        // 4: Warm Creamy Apricot-Milk Belly Oval (matches reference render!)
+        pal[4][i] = quant565(184.0f + 70.0f * std::pow(t, 0.58f),
+                             152.0f + 78.0f * std::pow(t, 0.72f),
+                             120.0f + 84.0f * std::pow(t, 0.88f));
         // 5: Iconic Emerald Frog-Green Eye Bulb
-        pal[5][i] = quant565(52.0f  + 88.0f  * std::pow(t, 0.78f),
-                             88.0f  + 112.0f * std::pow(t, 0.68f),
-                             36.0f  + 66.0f  * std::pow(t, 0.90f));
+        pal[5][i] = quant565(56.0f  + 92.0f  * std::pow(t, 0.76f),
+                             96.0f  + 114.0f * std::pow(t, 0.66f),
+                             40.0f  + 70.0f  * std::pow(t, 0.88f));
     }
 
     auto drawViewInto = [&](std::vector<uint8_t>& buf, int outW, int ox, int oy, int tw, int th,
@@ -670,8 +690,18 @@ void renderGouraudPreview(const std::vector<OutVert>& verts, const std::vector<I
             float ndv  = clampf(nx*viewO.x + ny*viewO.y + nz*viewO.z, 0.0f, 1.0f);
             float rim  = (1.0f - ndv) * (1.0f - ndv);
             float ao255 = 147.9f + static_cast<float>(verts[i].ao) * 0.42f;
-            float lum = clampf((ndl*ndl*0.62f + ndl*0.24f + fill*0.08f + rim*0.16f) * ao255, 0.0f, 255.0f);
-            sv[i] = {tw * 0.5f + vx * invZ, th * 0.515f - vy * invZ, z, lum, verts[i].mat};
+            float baseLum = clampf((ndl*ndl*0.62f + ndl*0.24f + fill*0.08f + rim*0.16f) * (ao255 / 255.0f), 0.0f, 1.0f);
+            float lum;
+            if (verts[i].mat == 0) {
+                // Seamless airbrushed yellow -> caramel -> chocolate -> espresso gradient via per-vertex `part`!
+                float tb = static_cast<float>(verts[i].part) * (1.0f / 255.0f);
+                float lo = 126.0f - 122.0f * tb;
+                float spn = 129.0f - 65.0f * tb;
+                lum = clampf(lo + spn * baseLum, 0.0f, 255.0f);
+            } else {
+                lum = clampf(baseLum * 255.0f, 0.0f, 255.0f);
+            }
+            sv[i] = {tw * 0.5f + vx * invZ, th * 0.500f - vy * invZ, z, lum, verts[i].mat};
         }
 
         auto edge = [](float ax, float ay, float bx, float by, float cx, float cy) {
@@ -950,45 +980,61 @@ int main(int argc, char** argv) {
     recessUnderEye(eyeL);
     recessUnderEye(eyeR);
 
-    // 4. Classify high-res vertices into 3 clean body materials:
-    //    0 = Sunny Milk-Frog Yellow, 1 = Milky Cream-White Belly Oval, 2 = Dark Chocolate-Brown Hands & Feet
+    // 4. Classify high-res vertices into ONLY 2 hard-seam classes (0 = seamless body+limbs, 1 = cream belly)
+    //    AND extract exact continuous per-vertex brown-tint gradient `hiBrown` [0..1] directly from the
+    //    2048x2048 Meshy texture so wrists & ankles fade smoothly like an airbrush (ZERO hard cut)!
     std::vector<uint8_t> vertCls(nV, 0);
+    std::vector<float> hiBrown(nV, 0.0f);
     for (size_t i = 0; i < nV; ++i) {
         const Vec3& p = verts[i];
         float r = vRgb[i][0], g = vRgb[i][1], b = vRgb[i][2];
-        // Head region (y > 0.48 && |x| < 0.28): strictly yellow (eyes are 3D domes, mouth shaded by AO!)
+        // Head region (y > 0.48 && |x| < 0.28): strictly pure yellow (eyes are 3D domes)
         if (p.y > 0.48f && std::fabs(p.x) < 0.28f) {
             vertCls[i] = 0;
+            hiBrown[i] = 0.0f;
             continue;
         }
         // Milky cream belly oval on front torso
         if (p.y > -0.38f && p.y < 0.36f && p.z > -0.02f && p.x > -0.42f && p.x < 0.42f
             && r > 172.0f && g > 152.0f && b > 122.0f && (r - b) < 88.0f) {
             vertCls[i] = 1;
-            continue;
-        }
-        // Dark chocolate-brown hands & webbed feet (dark warm brown in original texture!)
-        bool inLimbTip = (p.y < -0.52f)                                   // both webbed feet
-                      || (p.x < -0.34f && p.y > 0.12f)                    // raised right kung-fu hand
-                      || (p.x > 0.06f && p.x < 0.36f && p.y > -0.15f && p.y < 0.22f && p.z > 0.18f); // tucked left fist
-        if (inLimbTip && r < 155.0f && g < 125.0f && b < 90.0f) {
-            vertCls[i] = 2;
+            hiBrown[i] = 0.0f;
             continue;
         }
         vertCls[i] = 0;
+        // Continuous brown-fade intensity sampled directly from the 2048x2048 texture on limbs/wrists/ankles!
+        // Include a generous transition zone up the forearm/shin so smooth airbrush fades are captured 100%!
+        bool inLimbZone = (p.y < -0.44f)                                             // lower shins, ankles & webbed feet
+                       || (p.x < -0.26f && p.y > 0.06f)                              // right forearm, wrist & kung-fu palm
+                       || (p.x > 0.02f && p.x < 0.40f && p.y > -0.22f && p.y < 0.26f && p.z > 0.12f); // left wrist & fist
+        if (inLimbZone) {
+            // Pure yellow body in Meshy texture has lum ~ 185..210; deep espresso fingertips have lum ~ 25..65!
+            float texLum = 0.299f * r + 0.587f * g + 0.114f * b;
+            float br = clampf((176.0f - texLum) / (176.0f - 44.0f), 0.0f, 1.0f);
+            hiBrown[i] = std::pow(br, 0.88f);
+        }
     }
 
-    // 4-pass morphological majority smoothing to eliminate isolated noise flecks on seams!
+    // 4-pass gentle diffusion of hiBrown on the 181K mesh for silky airbrushed wrist/ankle gradients!
+    for (int pass = 0; pass < 4; ++pass) {
+        std::vector<float> nxt(nV, 0.0f);
+        for (size_t i = 0; i < nV; ++i) {
+            if (vertCls[i] != 0) continue;
+            float s = hiBrown[i] * 2.0f;
+            for (uint32_t nb : adj[i]) s += hiBrown[nb];
+            nxt[i] = s / static_cast<float>(adj[i].size() + 2);
+        }
+        hiBrown.swap(nxt);
+    }
+
+    // 4-pass morphological majority smoothing for belly seam only
     for (int pass = 0; pass < 4; ++pass) {
         std::vector<uint8_t> nxt = vertCls;
         for (size_t i = 0; i < nV; ++i) {
-            int cnt[3] = {0, 0, 0};
-            cnt[vertCls[i]] += 2;
-            for (uint32_t nb : adj[i]) ++cnt[vertCls[nb]];
-            uint8_t best = 0;
-            if (cnt[1] > cnt[best]) best = 1;
-            if (cnt[2] > cnt[best]) best = 2;
-            nxt[i] = best;
+            int c0 = (vertCls[i] == 0) ? 2 : 0;
+            int c1 = (vertCls[i] == 1) ? 2 : 0;
+            for (uint32_t nb : adj[i]) { if (vertCls[nb] == 1) ++c1; else ++c0; }
+            nxt[i] = (c1 > c0) ? 1 : 0;
         }
         vertCls.swap(nxt);
     }
@@ -1071,6 +1117,7 @@ int main(int argc, char** argv) {
     for (uint32_t i = 0; i < hiVerts.size(); ++i) cellPts[cellWp[cellId(hiVerts[i])]++] = i;
 
     std::vector<Vec3> normals(verts.size());
+    std::vector<float> lowBrown(verts.size(), 0.0f);
     int compensated = 0;
     for (size_t i = 0; i < verts.size(); ++i) {
         const Vec3& p = verts[i];
@@ -1079,6 +1126,7 @@ int main(int argc, char** argv) {
         int cz = clampi(static_cast<int>((p.z - gMin) * gInv), 0, G - 1);
         float bestD2 = 1e9f;
         Vec3 bestN = lowNormals[i];
+        float bestBr = 0.0f;
         for (int dz = -1; dz <= 1; ++dz) {
             int nz = cz + dz; if (nz < 0 || nz >= G) continue;
             for (int dy = -1; dy <= 1; ++dy) {
@@ -1090,13 +1138,14 @@ int main(int argc, char** argv) {
                         uint32_t hi = cellPts[k];
                         Vec3 d = hiVerts[hi] - p;
                         float d2 = dot(d, d);
-                        if (d2 < bestD2) { bestD2 = d2; bestN = hiNormals[hi]; }
+                        if (d2 < bestD2) { bestD2 = d2; bestN = hiNormals[hi]; bestBr = hiBrown[hi]; }
                     }
                 }
             }
         }
         // 90% silky smoothed 181K high-res normal + 10% low-poly normal -> porcelain-smooth shading!
         normals[i] = normalize(bestN * 0.90f + lowNormals[i] * 0.10f);
+        lowBrown[i] = bestBr;
 
         // Convex chord-height arc volume compensation (skip delicate mouth slit so cheeks stay smooth!)
         bool nearMouth = (p.y > 0.53f && p.y < 0.65f && p.z > 0.08f && std::fabs(p.x) < 0.14f);
@@ -1150,10 +1199,13 @@ int main(int argc, char** argv) {
         ov.ny = static_cast<int8_t>(clampi(static_cast<int>(std::lround(n.y * 127.0f)), -127, 127));
         ov.nz = static_cast<int8_t>(clampi(static_cast<int>(std::lround(n.z * 127.0f)), -127, 127));
         ov.ao = static_cast<uint8_t>(clampi(static_cast<int>(((a - 0.48f) / 0.52f) * 255.0f + 0.5f), 0, 255));
-        if (cls == 0) ov.mat = 0;      // Sunny Milk-Frog Yellow
-        else if (cls == 1) ov.mat = 4; // Milky Cream-White Belly Oval
-        else ov.mat = 1;               // Chocolate-Brown Hands & Webbed Feet
-        ov.part = 0;
+        if (cls == 1) {
+            ov.mat = 4;  // Warm creamy apricot-milk belly oval
+            ov.part = 0;
+        } else {
+            ov.mat = 0;  // Seamless frog body + airbrushed yellow->caramel->chocolate->espresso limbs!
+            ov.part = static_cast<uint8_t>(clampi(static_cast<int>(lowBrown[vid] * 255.0f + 0.5f), 0, 255));
+        }
 
         uint32_t newId = static_cast<uint32_t>(outVerts.size());
         outVerts.push_back(ov);
