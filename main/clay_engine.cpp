@@ -332,14 +332,15 @@ void ClayEngine::beginPrepare(const AnimState& anim) {
     const float ps = dog_mesh::kPosScale;
 
     // Pre-combine rotation + scale + focal for rigid benchmark model (ZERO branches per vertex!)
+    // R = Rx(pitch) * Ry(yaw): vy = (sy*sp)*x + (cp)*y + (-cy*sp)*z - cp*obj_cy -> scr_y = cy_scr - focal*vy/z_cam
     xf_.m00 = focal * (cy * ps);
     xf_.m01 = 0.0f;
     xf_.m02 = focal * (sy * ps);
 
-    xf_.m10 = -focal * (-sy * sp * ps);
-    xf_.m11 = -focal * (cp * ps);
+    xf_.m10 = -focal * ( sy * sp * ps);
+    xf_.m11 = -focal * ( cp * ps);
     xf_.m12 = -focal * (-cy * sp * ps);
-    xf_.ty  =  focal * (cp * obj_cy);
+    xf_.ty  =  focal * ( cp * obj_cy);
 
     xf_.m20 =  cp * sy * ps;
     xf_.m21 = -sp * ps;
@@ -370,7 +371,7 @@ void ClayEngine::beginPrepare(const AnimState& anim) {
 void IRAM_ATTR ClayEngine::transformVertsRange(int start_idx, int end_idx) {
     const FrameXform xf = xf_;
     const float cx = kScreenW * 0.5f;
-    const float cy_scr = kScreenH * 0.515f;
+    const float cy_scr = kScreenH * 0.500f;
     const dog_mesh::PackedVert* const kv = sram_verts_
         ? static_cast<const dog_mesh::PackedVert*>(sram_verts_)
         : static_cast<const dog_mesh::PackedVert*>(flash_verts_);
