@@ -4,6 +4,11 @@
 
 namespace clay3d {
 
+enum class BenchmarkModel : uint8_t {
+    SankuaiMouse = 0,
+    MilkFrog = 1,
+};
+
 struct AnimState {
     float yaw_rad = 0.0f;
     float pitch_rad = 0.14f;
@@ -29,9 +34,13 @@ public:
     static constexpr int kNumStrips = 14;
     static constexpr int kNumSubStrips = 28; // 14 CO5300 strips x 2 per-strip closed-loop L/R halves
     static constexpr int kMaxSubW = 304;     // allows split_x in [164..304] even on 468px equator strip!
+    static constexpr int kNumModels = 2;
 
     bool init();
     void setStripBounds(int strip_idx, int x0, int w);
+    bool setModel(BenchmarkModel model);
+    BenchmarkModel model() const { return model_; }
+    const char* modelTitle() const;
 
     // 100% Dual-core parallel frame preparation (transform -> cull -> 28-op offset -> parallel scatter!)
     void beginPrepare(const AnimState& anim);
@@ -44,24 +53,30 @@ public:
     // Closed-loop per-strip load balancer: shifts split_x_[s] toward exact 50/50 Core0/Core1 timing!
     void updateStripSplit(int strip_idx, int32_t c0_us, int32_t c1_us);
     int stripSplitX(int strip_idx) const { return strip_split_x_[strip_idx]; }
-    int vertCount() const;
-    int triCount() const;
+    int vertCount() const { return vert_count_; }
+    int triCount() const { return tri_count_; }
 
     void renderSubStrip(int core_id, int tile_idx, int x0, int y0, int w, int h,
                         int dst_stride, uint16_t* dst_be, const FrameOverlay& ov,
                         uint32_t* out_bg_us = nullptr, uint32_t* out_tri_us = nullptr) const;
 
 private:
-    void buildPalettes();
+    void buildPalettes(BenchmarkModel model);
 
-    // 5 x (16+256+16) guarded pre-swapped RGB565 velvet Gouraud LUTs (2.8 KB in SRAM, zero inner-loop clamp!)
-    // 0=Golden Yellow, 1=Velvet Black Nose, 2=White Eye, 3=Solid Black Pupil, 4=Buttercream Belly
-    uint16_t pal_raw_[5][288] = {};
+    // 6 x (16+256+16) guarded pre-swapped RGB565 velvet Gouraud LUTs (3.4 KB in SRAM, zero inner-loop clamp!)
+    // Mouse: 0=GoldYellow, 1=BlackNose, 2=WhiteEye, 3=BlackPupil, 4=CreamBelly
+    // Frog : 0=FrogYellow, 1=BrownLimbs, 2=WhiteEye, 3=BlackPupil, 4=MilkyBelly, 5=EmeraldIris
+    uint16_t pal_raw_[6][288] = {};
     uint8_t y_to_sub_[466] = {};
 
-    // Mesh copies resident 100% in Internal SRAM (zero Flash cache misses!)
+    // Shared active-model SRAM buffers (100% resident in Internal SRAM; hot-swapped in 0.2 ms on model switch!)
     void* sram_verts_ = nullptr;
     void* sram_tris_ = nullptr;
+    const void* flash_verts_ = nullptr;
+    const void* flash_tris_ = nullptr;
+    BenchmarkModel model_ = BenchmarkModel::SankuaiMouse;
+    int vert_count_ = 0;
+    int tri_count_ = 0;
 
     // Per-core 16-bit strip Z-buffers (internal SRAM, 304 x 34 x 2 = 20.6 KB each).
     uint16_t* zbuf_[2] = {nullptr, nullptr};

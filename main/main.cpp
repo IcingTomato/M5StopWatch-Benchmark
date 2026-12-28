@@ -111,15 +111,17 @@ clay3d::RenderStats g_rstats{};
 uint32_t g_last_render_us = 0;
 uint32_t g_last_wait_us = 0;
 
-void refresh_sub_text(clay3d::FrameOverlay& ov) {
+void refresh_model_hud(clay3d::FrameOverlay& ov) {
+    std::snprintf(ov.title_text, sizeof(ov.title_text), "%s", g_engine.modelTitle());
     std::snprintf(ov.sub_text, sizeof(ov.sub_text), "%d TRIS  TE:%s",
                   g_engine.triCount(), g_te_sync ? "ON" : "OFF");
 }
 
 void print_stat() {
     std::printf(
-        "STAT fps=%.1f prep_ms=%.2f render_ms=%.2f bg_ms=%.2f tri_ms=%.2f wait_ms=%.2f vis_tri=%d bins=%d "
+        "STAT model=%d(%s) fps=%.1f prep_ms=%.2f render_ms=%.2f bg_ms=%.2f tri_ms=%.2f wait_ms=%.2f vis_tri=%d bins=%d "
         "yaw=%.1f pitch=%.1f spin=%d te=%d\n",
+        static_cast<int>(g_engine.model()), g_engine.modelTitle(),
         static_cast<double>(g_fps),
         static_cast<double>(g_rstats.prep_us) * 0.001,
         static_cast<double>(g_last_render_us) * 0.001,
@@ -144,12 +146,22 @@ void handle_cmd(const char* line, clay3d::FrameOverlay& ov) {
         g_anim.yaw_rad = fy * 0.01745329f;
         g_anim.pitch_rad = fp * 0.01745329f;
         std::printf("ACK ANGLE %.1f %.1f\n", static_cast<double>(fy), static_cast<double>(fp));
+    } else if (std::sscanf(line, "CMD MODEL %d", &a) == 1) {
+        g_engine.setModel((a & 1) ? clay3d::BenchmarkModel::MilkFrog : clay3d::BenchmarkModel::SankuaiMouse);
+        refresh_model_hud(ov);
+        std::printf("ACK MODEL %d (%s)\n", static_cast<int>(g_engine.model()), g_engine.modelTitle());
+    } else if (std::strcmp(line, "CMD MODEL") == 0) {
+        const auto next = (g_engine.model() == clay3d::BenchmarkModel::SankuaiMouse)
+            ? clay3d::BenchmarkModel::MilkFrog : clay3d::BenchmarkModel::SankuaiMouse;
+        g_engine.setModel(next);
+        refresh_model_hud(ov);
+        std::printf("ACK MODEL %d (%s)\n", static_cast<int>(g_engine.model()), g_engine.modelTitle());
     } else if (std::sscanf(line, "CMD SPIN %d", &a) == 1) {
         g_auto_spin = (a != 0);
         std::printf("ACK SPIN %d\n", g_auto_spin ? 1 : 0);
     } else if (std::sscanf(line, "CMD TE %d", &a) == 1) {
         g_te_sync = (a != 0);
-        refresh_sub_text(ov);
+        refresh_model_hud(ov);
         std::printf("ACK TE %d\n", g_te_sync ? 1 : 0);
     } else if (std::sscanf(line, "CMD HUD %d", &a) == 1) {
         g_show_hud = (a != 0);
@@ -217,8 +229,7 @@ extern "C" void app_main(void) {
     float touch_drag_dist = 0.0f;
 
     clay3d::FrameOverlay ov{};
-    std::snprintf(ov.title_text, sizeof(ov.title_text), "SANKUAI MOUSE");
-    refresh_sub_text(ov);
+    refresh_model_hud(ov);
     std::snprintf(ov.fps_text, sizeof(ov.fps_text), "--.- FPS");
 
     while (true) {
@@ -247,17 +258,22 @@ extern "C" void app_main(void) {
         }
 
         if (ev == raw_hw::InputEvent::PrevScene) {
-            // BtnA: toggle TE:OFF (max unthrottled FPS) vs TE:ON (59 Hz tear-free VSync)
-            g_te_sync = !g_te_sync;
-            refresh_sub_text(ov);
+            // BtnA (Yellow Top-Left): one-click switch SANKUAI MOUSE <-> MILK FROG!
+            const auto next = (g_engine.model() == clay3d::BenchmarkModel::SankuaiMouse)
+                ? clay3d::BenchmarkModel::MilkFrog : clay3d::BenchmarkModel::SankuaiMouse;
+            g_engine.setModel(next);
+            refresh_model_hud(ov);
+            ESP_LOGI(kTag, "Switched model -> %s (%d verts, %d tris)",
+                     g_engine.modelTitle(), g_engine.vertCount(), g_engine.triCount());
         } else if (ev == raw_hw::InputEvent::NextScene) {
-            // BtnB: toggle HUD ON/OFF (or resume auto-spin if paused)
+            // BtnB (Blue Top-Right): resume auto-spin if paused, else toggle TE:OFF <-> TE:ON
             if (!g_auto_spin) {
                 g_auto_spin = true;
                 g_yaw_vel = 0.0f;
                 g_pitch_vel = 0.0f;
             } else {
-                g_show_hud = !g_show_hud;
+                g_te_sync = !g_te_sync;
+                refresh_model_hud(ov);
             }
         }
 
