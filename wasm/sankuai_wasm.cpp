@@ -523,12 +523,13 @@ int wasm_render(float yaw_rad, float pitch_rad, int fps10, int show_hud, int mod
     const float obj_cy = 0.82f;
     const float ps = dog_mesh::kPosScale;
 
-    const float m00 =  focal * (cy * ps);
-    const float m02 =  focal * (sy * ps);
-    const float m10 = -focal * (-sy * sp * ps);
-    const float m11 = -focal * (cp * ps);
+    // R = Rx(pitch) * Ry(yaw): vy = (sy*sp)*x + (cp)*y + (-cy*sp)*z - cp*obj_cy -> scr_y = cy_scr - focal*vy/z_cam
+    const float m00 =  focal * ( cy * ps);
+    const float m02 =  focal * ( sy * ps);
+    const float m10 = -focal * ( sy * sp * ps);
+    const float m11 = -focal * ( cp * ps);
     const float m12 = -focal * (-cy * sp * ps);
-    const float ty  =  focal * (cp * obj_cy);
+    const float ty  =  focal * ( cp * obj_cy);
     const float m20 =  cp * sy * ps;
     const float m21 = -sp * ps;
     const float m22 = -cp * cy * ps;
@@ -552,7 +553,7 @@ int wasm_render(float yaw_rad, float pitch_rad, int fps10, int show_hud, int mod
     const float lv_x = viewO.x * nsv, lv_y = viewO.y * nsv, lv_z = viewO.z * nsv;
 
     const float cx_scr = kScreenW * 0.5f;
-    const float cy_scr = kScreenH * 0.515f;
+    const float cy_scr = kScreenH * 0.500f;
 
     const dog_mesh::PackedVert* const verts = g_model ? frog_mesh::kVerts : dog_mesh::kVerts;
     const dog_mesh::TriIdx* const tris      = g_model ? frog_mesh::kTris  : dog_mesh::kTris;
