@@ -165,16 +165,24 @@ void decimateQEM(std::vector<Vec3>& verts, std::vector<IndexedTri>& tris, std::v
         triN[ti] = fn;
         double d = -static_cast<double>(dot(fn, verts[t.a]));
 
-        // Curvature-adaptive quadric weighting: allocate denser tris to kung-fu palm/fingers,
-        // clenched fist, webbed frog toes, mouth crease, head silhouette, and belly rim!
+        // Silhouette-first curvature-adaptive QEM weighting:
+        // QEM plane error scales as 1/r^2, so tiny finger/toe crevices naturally have ~200x raw error vs
+        // the giant round belly/back/thighs. Strongly rebalance so round silhouettes get silky smooth arcs!
         double avgC = (static_cast<double>(hiCurv[t.a]) + hiCurv[t.b] + hiCurv[t.c]) * (1.0 / 3.0);
-        double w = 1.0 + std::min(16.0, avgC * 12000.0);
+        double w = 1.0;
         const Vec3& p = verts[t.a];
-        if (p.y > 0.42f && p.z > -0.05f) w *= 2.2;            // head, face & smiling mouth!
-        else if (p.x < -0.35f) w *= 2.4;                      // raised kung-fu palm & fingers!
-        else if (p.x > 0.14f && p.y > -0.15f && p.y < 0.25f && p.z > 0.15f) w *= 2.2; // clenched fist!
-        else if (p.y < -0.52f) w *= 2.2;                      // webbed frog feet & toes!
-        if (triCls[ti] == 2) w *= 1.3;                        // dark brown hands/feet details
+        if (triCls[ti] == 2) {
+            // Sweet-spot weight (~540-580 tris): keeps all 4 kung-fu fingers & webbed toes crisp while
+            // leaving ~2,040 silky triangles for the round yellow body, head, back, thighs & belly!
+            w = 0.24 + std::min(0.90, avgC * 650.0);
+        } else if (triCls[ti] == 1) {
+            // Giant round milky-white belly: ~360-420 silky triangles!
+            w = 32.0 + std::min(28.0, avgC * 12000.0);
+        } else {
+            // Round yellow head, shoulders, back, butt, thighs & arms: ~1,750 silky triangles!
+            w = 20.0 + std::min(36.0, avgC * 14000.0);
+            if (p.y > 0.35f) w *= 1.4; // extra-round head & cheeks!
+        }
 
         Q[t.a].addPlane(fn.x, fn.y, fn.z, d, w);
         Q[t.b].addPlane(fn.x, fn.y, fn.z, d, w);
@@ -291,8 +299,10 @@ void decimateQEM(std::vector<Vec3>& verts, std::vector<IndexedTri>& tris, std::v
                 else { outPos = pv; outCost = cv; }
             }
         }
+        // Strong edge-length regularizer prevents long flat polygonal chords on the big round torso/belly/back!
         float eLen = length(pv - pu);
-        outCost += static_cast<double>(eLen * eLen) * 1e-6;
+        double reg = ((vClsMask[u] | vClsMask[v]) == 4u) ? 2e-6 : 6e-5;
+        outCost += static_cast<double>(eLen * eLen) * reg;
         return true;
     };
 
@@ -853,6 +863,18 @@ int main(int argc, char** argv) {
     }
     for (Vec3& n : hiNormals) n = normalize(n);
 
+    // 6-pass gentle normal smoothing on the 181K high-res mesh to eliminate Meshy micro-facets & mouth ripples
+    // so transferred normals flow like silky porcelain/vinyl across head, cheeks, belly, back & thighs!
+    for (int it = 0; it < 6; ++it) {
+        std::vector<Vec3> nxt(nV);
+        for (size_t i = 0; i < nV; ++i) {
+            Vec3 s = hiNormals[i] * 2.0f;
+            for (uint32_t nb : adj[i]) s = s + hiNormals[nb];
+            nxt[i] = normalize(s);
+        }
+        hiNormals.swap(nxt);
+    }
+
     std::vector<float> curv(nV, 0.0f);
     for (size_t i = 0; i < nV; ++i) {
         if (adj[i].empty()) continue;
@@ -1073,15 +1095,18 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        normals[i] = normalize(bestN * 0.75f + lowNormals[i] * 0.25f);
+        // 90% silky smoothed 181K high-res normal + 10% low-poly normal -> porcelain-smooth shading!
+        normals[i] = normalize(bestN * 0.90f + lowNormals[i] * 0.10f);
 
-        if (!lowAdj[i].empty() && __builtin_popcount(lowClsMask[i]) == 1) {
+        // Convex chord-height arc volume compensation (skip delicate mouth slit so cheeks stay smooth!)
+        bool nearMouth = (p.y > 0.53f && p.y < 0.65f && p.z > 0.08f && std::fabs(p.x) < 0.14f);
+        if (!nearMouth && !lowAdj[i].empty() && __builtin_popcount(lowClsMask[i]) == 1) {
             Vec3 avgNb = {0, 0, 0};
             for (uint32_t nb : lowAdj[i]) avgNb = avgNb + verts[nb];
             avgNb = avgNb * (1.0f / static_cast<float>(lowAdj[i].size()));
             float chordSag = dot(p - avgNb, normals[i]);
-            if (chordSag > 0.0005f) {
-                float push = clampf(chordSag * 0.26f, 0.0f, 0.0050f);
+            if (chordSag > 0.0004f) {
+                float push = clampf(chordSag * 0.38f, 0.0f, 0.0075f);
                 verts[i] = p + normals[i] * push;
                 ++compensated;
             }
@@ -1152,7 +1177,7 @@ int main(int argc, char** argv) {
         const Vec3 c = e.surfCenter - fwd * (R * 0.46f);
         const Vec3 right = normalize(cross(Vec3{0, 1, 0}, fwd));
         const Vec3 up = cross(fwd, right);
-        constexpr int kSeg = 20;
+        constexpr int kSeg = 16; // sub-pixel circular at 14px eye radius, frees +88 tris for round body!
         constexpr float kZDepth = 0.82f; // plump bulging frog eye dome!
 
         auto pushV = [&](Vec3 pos, Vec3 n, uint8_t mat) -> uint32_t {
